@@ -581,6 +581,12 @@ const SAGA_WRITE_FAILURES: SagaWriteFailure[] = [
 	},
 ];
 
+// A Claude-on-Vertex row carries its request address as a `{project}`/`{location}`
+// template and the registry offers it only when both values are configured, so a
+// fallback selector may name one. The selector-preservation tests below use that row.
+process.env.GOOGLE_CLOUD_PROJECT = "fallback-selector-test";
+process.env.GOOGLE_VERTEX_LOCATION = "us-central1";
+
 describe("AgentSession retry fallback", () => {
 	const h = useRetryFallbackHarness();
 
@@ -1674,9 +1680,9 @@ describe("AgentSession retry fallback", () => {
 		},
 		{
 			name: "an id-prefixed wildcard entry re-prefixing the bare id",
-			model: FLASH,
+			model: "google/gemini-3.5-flash",
 			chains: { "google/*": ["openrouter/google/*"] },
-			to: "openrouter/google/gemini-2.5-flash",
+			to: "openrouter/google/gemini-3.5-flash",
 			role: "google/*",
 		},
 		{
