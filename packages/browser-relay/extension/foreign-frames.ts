@@ -3,9 +3,10 @@
  * While any frame of a tab, cross-site ones included, shows another extension's page, Chrome refuses this
  * extension's debugger there: `attach` and every `sendCommand` fail with "Cannot access a chrome-extension:// URL
  * of different extension". Password managers draw their inline autofill menus as such frames on a focused field.
- * Chrome checks before running the request, so a refused one is retried once every such frame is pointed at an
- * empty document (`srcdoc` outranks `src`, so a vendor that re-points the same frame later loads nothing) and
- * hidden: an inline menu sits over the controls below its field, and emptied it would cover them as a blank box.
+ * Chrome checks before running the request, so a refused one is retried once every such frame is replaced by a
+ * blank one (a `srcdoc` set on the vendor's own element can lose to a `src` navigation already under way, and
+ * then the vendor's page commits) and hidden: an inline menu sits over the controls below its field, and emptied
+ * it would cover them as a blank box.
  * The relay asks for this only in a tab omp drives, so the user's other tabs keep their menus.
  */
 
@@ -24,6 +25,7 @@ interface PageElement {
 	getAttribute(name: string): string | null;
 	setAttribute(name: string, value: string): void;
 	readonly style: { setProperty(name: string, value: string, priority?: string): void };
+	replaceWith(element: PageElement): void;
 }
 /** A document or shadow root the injected sweep walks. */
 interface PageRoot {
@@ -32,6 +34,7 @@ interface PageRoot {
 /** The page's `document`, for walking its elements. */
 interface PageDocument extends PageRoot {
 	createTreeWalker(root: PageRoot, whatToShow: number): { nextNode(): PageElement | null };
+	createElement(tagName: string): PageElement;
 }
 /** `chrome.dom` as a content script sees it: reaches shadow roots another extension created closed. */
 interface PageDom {
@@ -148,9 +151,9 @@ async function reportEmptied(tabId: number, srcsByFrame: Map<number, string[]>):
 }
 
 /**
- * Empty and hide other extensions' frames in every frame of the tab; the count of such frames found, emptied now or
- * by an earlier sweep, so the retries go on while an emptied frame's blank document has yet to commit. The frames
- * emptied now are reported (`onForeignFramesHidden`).
+ * Empty and hide other extensions' frames in every frame of the tab; the count of such frames found and emptied,
+ * so the retries go on while an emptied frame's blank document has yet to commit. The frames emptied are reported
+ * (`onForeignFramesHidden`).
  */
 async function neutralizeForeignFrames(tabId: number): Promise<number> {
 	let results: Array<chrome.scripting.InjectionResult<{ found: number; emptied: string[] }>>;
@@ -165,7 +168,9 @@ async function neutralizeForeignFrames(tabId: number): Promise<number> {
 				// `Document` (absent from some programs that load this module) is wider than the walk needs.
 				const documentKey: string = "document";
 				const page: PageDocument = Reflect.get(globalThis, documentKey);
-				const dom: PageDom = chrome.dom;
+				// The widened element shape above is not the DOM lib's `Element`; `chrome.dom` only hands it back to
+				// `openOrClosedShadowRoot`, so the reduced view is the one the sweep walks.
+				const dom = chrome.dom as unknown as PageDom;
 				const visit = (root: PageRoot) => {
 					// `NodeFilter.SHOW_ELEMENT`; the function is serialized, so it can't close over a module constant.
 					const walker = page.createTreeWalker(root, 1);
@@ -174,16 +179,20 @@ async function neutralizeForeignFrames(tabId: number): Promise<number> {
 						if (tag === "IFRAME" || tag === "FRAME") {
 							const src = element.getAttribute("src") ?? "";
 							if (src.startsWith("chrome-extension://") && !src.startsWith(`chrome-extension://${self}/`)) {
-								// `srcdoc` outranks `src`; a `<frame>` has no `srcdoc`. Setting `srcdoc` again would
-								// reload the frame and delay the blank document the retry waits for.
+								element.style.setProperty("display", "none", "important");
+								// `srcdoc` outranks `src`, but set on the vendor's own element it loses to a `src`
+								// navigation already under way: that document commits, and Chrome then refuses the
+								// blank one. A fresh element has no such navigation and loads the blank document at
+								// once. A vendor that re-points the old element later re-points a detached one.
 								if (tag === "FRAME") {
 									element.setAttribute("src", "about:blank");
-									swept.emptied.push(src);
-								} else if (element.getAttribute("srcdoc") === null) {
-									element.setAttribute("srcdoc", "");
-									swept.emptied.push(src);
+								} else {
+									const blank = page.createElement("iframe");
+									blank.setAttribute("srcdoc", "");
+									blank.style.setProperty("display", "none", "important");
+									element.replaceWith(blank);
 								}
-								element.style.setProperty("display", "none", "important");
+								swept.emptied.push(src);
 								swept.found++;
 							}
 						}
