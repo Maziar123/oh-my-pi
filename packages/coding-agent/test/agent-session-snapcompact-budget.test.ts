@@ -224,13 +224,19 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 			const result = await session.compact(undefined, { mode: "snapcompact" });
 			const rpc = encodeRpcFrame({ id: "c1", type: "response", command: "compact", success: true, data: result });
 			expect(JSON.parse(rpc)).toMatchObject({ success: true });
-			expect(result.preserveData).toEqual({ extensionState: "keep-me" });
+			expect(result.preserveData).toEqual({ extensionState: "keep-me", "omp:retainedMessageTokenBudget": 59549 });
 		} else {
 			await session.runIdleCompaction();
 			const end = events.find(event => event.type === "auto_compaction_end" && event.result);
-			expect(end?.type === "auto_compaction_end" && end.result?.preserveData).toEqual({ extensionState: "keep-me" });
+			expect(end?.type === "auto_compaction_end" && end.result?.preserveData).toEqual({
+				extensionState: "keep-me",
+				"omp:retainedMessageTokenBudget": 64000,
+			});
 		}
-		expect(compactionEntry().preserveData).toEqual(stub.preserveData);
+		expect(compactionEntry().preserveData).toEqual({
+			...stub.preserveData,
+			"omp:retainedMessageTokenBudget": mode === "manual" ? 59549 : 64000,
+		});
 	});
 
 	it("re-renders an archive over the frame payload budget at fewer frames instead of rejecting it", async () => {

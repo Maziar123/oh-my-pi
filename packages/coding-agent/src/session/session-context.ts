@@ -14,6 +14,7 @@ import {
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
+export type { TextContent } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -255,7 +256,7 @@ function snapcompactHistoryBlocksForContext(
  * against the serialized edges would need the serializer's exact section bounds.
  * The prompts render through retained-prompts.md, which labels them as user instructions and marks a cut.
  */
-function retainedUserTextBlock(
+export function retainedUserTextBlock(
 	path: readonly SessionEntry[],
 	start: number,
 	end: number,
@@ -293,6 +294,41 @@ function retainedUserTextBlock(
 	}
 	if (kept.length === 0) return undefined;
 	return { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
+}
+
+/** The retained-prompt span a compaction covering `firstKeptEntryId` reads back: after the last `/clear` boundary, up to the kept tail. */
+export function snapcompactRetainedSpan(
+	path: readonly SessionEntry[],
+	firstKeptEntryId: string,
+	compactionIdx: number,
+): { start: number; end: number } {
+	const resetBoundaryIdx = path.reduce((latest, entry, i) => (entry.type === "reset_boundary" ? i : latest), -1);
+	const firstKeptIdx = path.findIndex((entry, index) => index < compactionIdx && entry.id === firstKeptEntryId);
+	return { start: resetBoundaryIdx + 1, end: firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx };
+}
+
+/** PreserveData key pinning the retained-message token budget a snapcompact pass chose at commit time. */
+export const SNAPCOMPACT_RETAINED_BUDGET_KEY = "omp:retainedMessageTokenBudget";
+
+/** The pinned retained budget on a compaction entry's preserveData, when it holds a finite non-negative number. */
+export function snapcompactRetainedBudgetPin(preserveData: Record<string, unknown> | undefined): number | undefined {
+	const value = preserveData?.[SNAPCOMPACT_RETAINED_BUDGET_KEY];
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * The retained budget a rebuild may spend: the pin recorded at commit time
+ * bounds expansion (a later setting raise must not re-inflate an archive that
+ * was sized without the extra text), while a lower live setting still
+ * contracts. Unpinned archives keep the plain setting, or the V2 default.
+ */
+export function resolveRetainedMessageBudget(
+	preserveData: Record<string, unknown> | undefined,
+	setting: number | undefined,
+): number {
+	const pin = snapcompactRetainedBudgetPin(preserveData);
+	if (pin === undefined) return setting ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
+	return setting === undefined ? pin : Math.min(pin, setting);
 }
 
 /** The text of a prompt the user wrote: never agent-sent, synthetic, or excluded from context. */
@@ -695,13 +731,14 @@ export function buildSessionContext(
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
 		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
+		const retainedBudget = resolveRetainedMessageBudget(compaction.preserveData, options?.retainedMessageTokenBudget);
 		const retainedPrompts =
 			snapcompactArchive && snapcompactBlocks
 				? retainedUserTextBlock(
 						path,
 						resetBoundaryIdx + 1,
 						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
-						options?.retainedMessageTokenBudget,
+						retainedBudget,
 					)
 				: undefined;
 		const compactionSummaryMsg = createCompactionSummaryMessage(

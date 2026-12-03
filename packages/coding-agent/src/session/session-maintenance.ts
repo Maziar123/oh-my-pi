@@ -120,14 +120,19 @@ import {
 	resolveContextPromotionConfiguredTarget,
 	resolveRoleModelFull,
 } from "./role-models";
-import type { BuildSessionContextOptions, SessionContext } from "./session-context";
+import type { BuildSessionContextOptions, SessionContext, TextContent } from "./session-context";
 import {
 	buildSessionContext,
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
 	isTranscriptEntry,
+	retainedUserTextBlock,
+	resolveRetainedMessageBudget,
+	SNAPCOMPACT_RETAINED_BUDGET_KEY,
+	snapcompactRetainedSpan,
 } from "./session-context";
+import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
 import type { SessionManager } from "./session-manager";
@@ -386,6 +391,21 @@ const PRUNE_CACHE_WARM_SUFFIX_TOKENS = 8_000;
  * still-warm prefix is busted by the flush. 90 min leaves margin over the 1h TTL.
  */
 const PRUNE_IDLE_FLUSH_MS = 90 * 60_000;
+
+/**
+ * Room arithmetic one snapcompact pass was sized under: the configured
+ * retained budget plus the trigger- and window-side envelopes the frames were
+ * capped against, so the retained-prompt budget can be computed from what is
+ * actually left over after the archive's frames.
+ */
+type SnapcompactRoom = {
+	settingBudget: number;
+	roomBudget: number;
+	totalBudget: number;
+	baseTokens: number;
+	capReserve: number;
+	frameCost: number;
+};
 
 /** Share of the room under the compaction trigger a snapcompact archive may fill; the rest is left for new turns. */
 const SNAPCOMPACT_ARCHIVE_SHARE = 0.5;
@@ -1659,12 +1679,12 @@ export class SessionMaintenance {
 			let codexCompaction: CodexCompactionContext | undefined;
 
 			// Snapcompact runs locally first. The frame cap is sized from the room
-			// under the compaction trigger via #computeSnapcompactMaxFrames (and
+			// under the compaction trigger via #snapcompactRoom (and
 			// never past the window fit, issue #3247). A local blocker rejects
 			// this method, allowing the configured preference order to continue.
 			let snapcompactResult: snapcompact.CompactionResult | undefined;
 			if (snapcompactReady) {
-				const maxFrames = this.#computeSnapcompactMaxFrames(preparation, effectiveSettings, 0);
+				const { maxFrames, ...room } = this.#snapcompactRoom(preparation, effectiveSettings, 0);
 				if (maxFrames < 1) {
 					logger.warn("Snapcompact skipped: kept history alone exceeds the context budget", {
 						model: this.#model?.id,
@@ -1675,6 +1695,7 @@ export class SessionMaintenance {
 					if (!shape) {
 						throw new Error("snapcompact shape was not resolved before rendering.");
 					}
+					const reductionBaseline = this.#projectPreSnapcompactContextTokens(preparation);
 					snapcompactResult = await this.#renderSnapcompactArchive(
 						preparation,
 						{
@@ -1686,6 +1707,8 @@ export class SessionMaintenance {
 						},
 						effectiveSettings,
 						0,
+						room,
+						reductionBaseline,
 					);
 					if (!snapcompactResult) {
 						throw snapcompactFailure("snapcompact produced too much standing image payload for one request");
@@ -1702,7 +1725,6 @@ export class SessionMaintenance {
 					const projectedForReduction = this.#projectSnapcompactContextTokens(preparation, snapcompactResult, {
 						excludeEncryptedReasoning: true,
 					});
-					const reductionBaseline = this.#projectPreSnapcompactContextTokens(preparation);
 					if (projectedForReduction >= reductionBaseline) {
 						logger.warn("Snapcompact projection would not reduce context", {
 							model: this.#model?.id,
@@ -4376,15 +4398,32 @@ export class SessionMaintenance {
 	 * Without this cap, the bundled `MAX_FRAMES_DEFAULT = 80` × 5024 tokens =
 	 * ~402k frame-token projection always overflows any sub-1M-token window
 	 * (issue #3247).
+	 *
+	 * The room object also carries the arithmetic the retained-prompt budget
+	 * needs: the retained prompts ride inside the summary message, so
+	 * {@link #snapcompactRetainedBudgetFor} grants them the trigger- and
+	 * window-room left over after the frames the archive actually held.
 	 */
-	#computeSnapcompactMaxFrames(
+	#snapcompactRoom(
 		preparation: CompactionPreparation,
 		settings: EngineCompactionSettings,
 		pendingTokens: number,
-	): number {
+		retainedReserve = 0,
+	): SnapcompactRoom & { maxFrames: number } {
 		const ctxWindow = this.#model?.contextWindow ?? 0;
 		const shape = snapcompact.resolveShape(this.#model, cfgSnapcompactShape.get(this.#host.settings));
-		if (ctxWindow <= 0) return this.#snapcompactFrameHardCap(shape);
+		const settingBudget = this.#contextBuildOptions.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
+		if (ctxWindow <= 0) {
+			return {
+				maxFrames: this.#snapcompactFrameHardCap(shape),
+				settingBudget,
+				roomBudget: Number.POSITIVE_INFINITY,
+				totalBudget: Number.POSITIVE_INFINITY,
+				baseTokens: 0,
+				capReserve: 0,
+				frameCost: snapcompact.plannedFrameTokens(shape),
+			};
+		}
 		const reserve = effectiveReserveTokens(ctxWindow, settings);
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
@@ -4396,7 +4435,17 @@ export class SessionMaintenance {
 		// Skip iff there is no headroom whatsoever; a text-only archive costs
 		// far less than the cap reserve below, so any positive residual is
 		// worth attempting and the projection guard catches actual overflow.
-		if (baseTokens >= totalBudget) return 0;
+		if (baseTokens >= totalBudget) {
+			return {
+				maxFrames: 0,
+				settingBudget,
+				roomBudget: 0,
+				totalBudget,
+				baseTokens,
+				capReserve: 0,
+				frameCost: snapcompact.plannedFrameTokens(shape),
+			};
+		}
 		// Cap reserve mirrors what `countMessage(summaryMessage)` will charge
 		// when frames > 0: `countTokens(summaryTemplate ‖ textHead ‖ textTail)`
 		// plus each frame at the reading model's frame price. Resolve the shape this
@@ -4434,8 +4483,12 @@ export class SessionMaintenance {
 			SNAPCOMPACT_ARCHIVE_SHARE * (thresholdTokens - fixedTokens),
 			SNAPCOMPACT_POST_COMPACTION_TARGET * thresholdTokens - fixedTokens,
 		);
-		const frameBudget = Math.min(totalBudget - baseTokens - capReserve, roomBudget);
+		const frameBudget = Math.min(
+			totalBudget - baseTokens - capReserve - retainedReserve,
+			roomBudget - retainedReserve,
+		);
 		const frameCost = snapcompact.plannedFrameTokens(shape);
+		const room: SnapcompactRoom = { settingBudget, roomBudget, totalBudget, baseTokens, capReserve, frameCost };
 		if (roomBudget < frameCost) {
 			logger.warn("Snapcompact archive has no room under the compaction trigger", {
 				model: this.#model?.id,
@@ -4443,8 +4496,99 @@ export class SessionMaintenance {
 				fixedTokens,
 			});
 		}
-		if (frameBudget < frameCost) return 1;
-		return Math.min(Math.floor(frameBudget / frameCost), this.#snapcompactFrameHardCap(shape));
+		if (frameBudget < frameCost) return { maxFrames: 1, ...room };
+		return {
+			maxFrames: Math.min(Math.floor(frameBudget / frameCost), this.#snapcompactFrameHardCap(shape)),
+			...room,
+		};
+	}
+
+	/**
+	 * The retained-prompt cap for a rendered result: what is left of the
+	 * trigger/window room after the base tokens, the archive's frames and the
+	 * summary cap reserve, capped at the V2 retained budget and floored at 0 —
+	 * and bounded again so the honest projection (block included) still sits
+	 * at least one token below the caller's guard baseline: the block must
+	 * never erase the archive's reduction. Frames are sized before the cap is
+	 * known, so when the cap consumed budget the frames did not reserve, one
+	 * re-fit shrinks the frames by the cap, both bounds are recomputed from
+	 * the exact leftover, and the final min wins; each step only lowers, so
+	 * the two passes cannot oscillate.
+	 */
+	#snapcompactRetainedBudgetFor(
+		result: snapcompact.CompactionResult,
+		preparation: CompactionPreparation,
+		room: SnapcompactRoom,
+		reductionBaseline: number,
+	): number {
+		const frameCap = (frames: number): number =>
+			Math.max(
+				0,
+				Math.min(
+					V2_RETAINED_MESSAGE_TOKEN_BUDGET,
+					room.roomBudget - room.baseTokens - frames * room.frameCost - room.capReserve,
+				),
+			);
+		// The block must also not erase the archive's reduction: the guards
+		// compare the honest projection (block included) against the
+		// pre-compaction baseline in the excludeEncryptedReasoning domain, so
+		// the cap leaves the projection at least one token below it.
+		const projectedNoRetained = (frameCount: number): number => {
+			// A pin of 0 yields no block, so this prices base + frames + text edges —
+			// everything the rebuilt context carries besides the retained prompts.
+			const probe = { ...result, preserveData: { ...result.preserveData, [SNAPCOMPACT_RETAINED_BUDGET_KEY]: 0 } };
+			return this.#projectSnapcompactContextTokens(preparation, probe, { excludeEncryptedReasoning: true });
+		};
+		const reductionCap = (frameCount: number): number =>
+			Math.max(0, reductionBaseline - 1 - projectedNoRetained(frameCount));
+		const frames = snapcompact.getPreservedArchive(result.preserveData)?.frames.length ?? 0;
+		let cap = Math.min(frameCap(frames), reductionCap(frames));
+		if (cap > 0 && frames > 1) {
+			// The frames were sized without reserving the retained block; re-fit
+			// them once with the cap carved out of their frame budget — the same
+			// min(window-side, trigger-side) budget #snapcompactRoom used, with the
+			// cap subtracted — then recompute both bounds from the exact leftover
+			// the refit leaves and take the final min. Never grows above the
+			// frames the archive held, and each step only lowers, so the two
+			// passes cannot oscillate.
+			const refitBudget = Math.min(
+				room.totalBudget - room.baseTokens - room.capReserve - cap,
+				room.roomBudget - cap,
+			);
+			const refit = Math.max(1, Math.min(frames, Math.floor(Math.max(0, refitBudget) / room.frameCost)));
+			cap = Math.min(frameCap(refit), reductionCap(refit));
+		}
+		// The block's template and per-prompt labels ride outside `maxTokens`,
+		// so the bound above undershoots by that overhead. One measured
+		// correction at the chosen cap absorbs it; the guard then sees a strict `<`.
+		const chosen = { ...result, preserveData: { ...result.preserveData, [SNAPCOMPACT_RETAINED_BUDGET_KEY]: cap } };
+		const projected = this.#projectSnapcompactContextTokens(preparation, chosen, { excludeEncryptedReasoning: true });
+		if (projected >= reductionBaseline) cap = Math.max(0, cap - (projected - reductionBaseline + 1));
+		return cap;
+	}
+
+	/** Record the retained budget this pass sized against, so rebuilds cannot expand past the projection. */
+	#withSnapcompactRetainedBudgetPin(
+		result: snapcompact.CompactionResult,
+		preparation: CompactionPreparation,
+		room: SnapcompactRoom,
+		reductionBaseline: number,
+	) {
+		const budget = this.#snapcompactRetainedBudgetFor(result, preparation, room, reductionBaseline);
+		return {
+			...result,
+			preserveData: {
+				...result.preserveData,
+				[SNAPCOMPACT_RETAINED_BUDGET_KEY]: budget,
+			},
+		};
+	}
+
+	/** The retained-prompt block a rebuild will attach beside this archive's frames, under `maxTokens`. */
+	#snapcompactRetainedPromptsBlock(firstKeptEntryId: string, maxTokens: number): TextContent | undefined {
+		const branch = this.#host.sessionManager.getBranch();
+		const span = snapcompactRetainedSpan(branch, firstKeptEntryId, branch.length);
+		return retainedUserTextBlock(branch, span.start, span.end, maxTokens);
 	}
 
 	/**
@@ -4500,7 +4644,7 @@ export class SessionMaintenance {
 	 * with the oldest frames dropped while it breaks either budget, at most
 	 * twice (the second pass absorbs per-frame variance):
 	 * - {@link snapcompact.frameDataBytesBudget} for the active model: the cap from
-	 *   {@link #computeSnapcompactMaxFrames} sizes bytes from a per-shape
+	 *   {@link #snapcompactRoom} sizes bytes from a per-shape
 	 *   estimate, and denser frames (for example, CJK prose) run
 	 *   heavier, so the fit is `frames × budget / payload`;
 	 * - {@link SNAPCOMPACT_POST_COMPACTION_TARGET} of the threshold, counting
@@ -4517,8 +4661,15 @@ export class SessionMaintenance {
 		options: snapcompact.Options<AgentMessage>,
 		settings: EngineCompactionSettings,
 		pendingTokens: number,
+		room: SnapcompactRoom,
+		reductionBaseline: number,
 	): Promise<snapcompact.CompactionResult | undefined> {
-		let result = await snapcompact.compact(preparation, options);
+		// Every pass records the retained-prompt budget this render was sized
+		// against so later rebuilds cannot spend more than the projection
+		// measured. Re-pinning after each re-render tracks the final frames.
+		const pinRetainedBudget = (candidate: snapcompact.CompactionResult) =>
+			this.#withSnapcompactRetainedBudgetPin(candidate, preparation, room, reductionBaseline);
+		let result = pinRetainedBudget(await snapcompact.compact(preparation, options));
 		let framePayloadBytes = this.#snapcompactFramePayloadBytes(result);
 		const ctxWindow = this.#model?.contextWindow ?? 0;
 		const frameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
@@ -4550,7 +4701,7 @@ export class SessionMaintenance {
 				targetTokens,
 				maxFrames,
 			});
-			result = await snapcompact.compact(preparation, { ...options, maxFrames });
+			result = pinRetainedBudget(await snapcompact.compact(preparation, { ...options, maxFrames }));
 			framePayloadBytes = this.#snapcompactFramePayloadBytes(result);
 		}
 		const finalFrameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
@@ -4605,6 +4756,17 @@ export class SessionMaintenance {
 		const blocks = archive
 			? snapcompact.historyBlocks(archive, { maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model) })
 			: undefined;
+		// The rebuild (buildSessionContext) attaches a retained-prompts text
+		// block beside these frames, so the projection must count it too —
+		// under the pin when this result carries one, the live setting budget
+		// otherwise. The block is what a projection once missed, letting an
+		// archive commit that then rebuilt ~64k tokens over its projection.
+		const retainedBudget = resolveRetainedMessageBudget(
+			result.preserveData,
+			this.#contextBuildOptions.retainedMessageTokenBudget,
+		);
+		const retainedPrompts =
+			archive && blocks ? this.#snapcompactRetainedPromptsBlock(result.firstKeptEntryId, retainedBudget) : undefined;
 		const summaryMessage = createCompactionSummaryMessage(
 			result.summary,
 			result.tokensBefore,
@@ -4612,6 +4774,7 @@ export class SessionMaintenance {
 			{
 				shortSummary: result.shortSummary,
 				blocks,
+				retainedPrompts: retainedPrompts && [retainedPrompts],
 			},
 		);
 		let tokens =
@@ -5086,10 +5249,10 @@ export class SessionMaintenance {
 	 * Frame budget for {@link #rescueSnapcompactFrameOverflow}: targets
 	 * `COMPACTION_RECOVERY_BAND × threshold` (the same band
 	 * {@link #compactionCreatedHeadroom} re-tests), not the budget
-	 * {@link #computeSnapcompactMaxFrames} sizes against — a rebuilt archive
+	 * {@link #snapcompactRoom} sizes against — a rebuilt archive
 	 * must land back under the maintenance trigger, or the next settle
 	 * re-enters the same dead-end. Cap reserve mirrors
-	 * #computeSnapcompactMaxFrames (text edges + summary template), and
+	 * #snapcompactRoom (text edges + summary template), and
 	 * `keptTailTokens` charges the kept entries AFTER the archive so the
 	 * budget mirrors what #compactionCreatedHeadroom will actually measure.
 	 * Returns 0 when not even one frame fits that budget — the rebuild could
@@ -5112,7 +5275,7 @@ export class SessionMaintenance {
 		const frameBudget = recoveryBandTokens - baseTokens - keptTailTokens - textEdgeTokens - SUMMARY_TEMPLATE_TOKENS;
 		const frameCost = snapcompact.plannedFrameTokens(shape);
 		if (frameBudget < frameCost) return 0;
-		// Same hard caps as #computeSnapcompactMaxFrames: a threshold-derived
+		// Same hard caps as #snapcompactRoom: a threshold-derived
 		// count above the per-request payload or provider image budget would
 		// "shrink" a huge archive to a frame count the rebuilt prompt can never
 		// attach anyway.
@@ -6132,7 +6295,7 @@ export class SessionMaintenance {
 
 			// Snapcompact runs locally first. The post-compaction context = kept-recent
 			// + a summary message carrying the imaged archive at the reading model's
-			// frame price; #computeSnapcompactMaxFrames sizes the frame cap from the
+			// frame price; #snapcompactRoom sizes the frame cap from the
 			// room under the trigger so the compaction leaves space for new turns
 			// instead of re-firing a few turns later. Any local blocker (missing
 			// font coverage, kept-history too large, post-render overflow, no room
@@ -6162,7 +6325,30 @@ export class SessionMaintenance {
 						"snapcompact disabled: no installed font covers the whole transcript; trying the next preferred compaction method.";
 				} else {
 					const pendingTokens = options.pendingContextTokens ?? 0;
-					const maxFrames = this.#computeSnapcompactMaxFrames(preparation, effectiveSettings, pendingTokens);
+					const { maxFrames, ...room } = this.#snapcompactRoom(preparation, effectiveSettings, pendingTokens);
+					// The baselines the post-render guards judge against, hoisted so the
+					// render can size the retained block under the same numbers.
+					const unreplacedSummary =
+						options.triggerContextTokens !== undefined &&
+						options.preparedContextTokens === undefined &&
+						!this.#replacesStandingSummary(preparation)
+							? this.#host.messages().find(message => message.role === "compactionSummary")
+							: undefined;
+					const reductionBaseline =
+						options.triggerContextTokens !== undefined
+							? Math.max(
+									0,
+									options.triggerContextTokens -
+										pendingTokens -
+										(unreplacedSummary ? this.#tokenizer.countMessage(unreplacedSummary) : 0),
+								)
+							: this.#projectPreSnapcompactContextTokens(preparation);
+					const preparedReductionBaseline =
+						options.preparedContextTokens === undefined
+							? reductionBaseline
+							: Math.max(0, reductionBaseline - options.preparedContextTokens) +
+								this.#projectPreSnapcompactContextTokens(preparation);
+					const branchBefore = this.#projectCurrentBranchContextTokens(pathEntriesForCompaction);
 					if (maxFrames < 1) {
 						logger.warn("Snapcompact skipped: kept history alone exceeds the context budget", {
 							model: this.#model?.id,
@@ -6193,6 +6379,8 @@ export class SessionMaintenance {
 							},
 							effectiveSettings,
 							pendingTokens,
+							room,
+							Math.min(preparedReductionBaseline, branchBefore) - 1,
 						);
 						if (!snapcompactResult) {
 							snapcompactBlocker =
@@ -6240,7 +6428,7 @@ export class SessionMaintenance {
 								!this.#compactionReducesContext(
 									preparation,
 									pathEntriesForCompaction,
-									this.#projectCurrentBranchContextTokens(pathEntriesForCompaction),
+									branchBefore,
 									snapcompactResult.firstKeptEntryId,
 									projectedForReduction,
 									preparedReductionBaseline,
