@@ -1,4 +1,7 @@
-import { logger } from "@oh-my-pi/pi-utils";
+// Subpath, not the pi-utils barrel: the barrel eagerly loads the native addon
+// (file-lock, ptree, sqlite), and this module is reachable from the computer
+// worker's readiness handshake, which must answer with addons disabled.
+import * as logger from "@oh-my-pi/pi-utils/logger";
 
 /** Narrow a value to a thenable so a rejection handler can be attached. */
 export function isThenable(value: unknown): value is PromiseLike<unknown> {
