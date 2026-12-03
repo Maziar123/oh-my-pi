@@ -940,7 +940,12 @@ async function focusTextEntryTarget(
 					matches(selector: string): boolean;
 					contains(other: unknown): boolean;
 					getRootNode(): {
-						activeElement?: { isContentEditable?: boolean; contains(other: unknown): boolean } | null;
+						activeElement?: {
+							isContentEditable?: boolean;
+							localName?: string;
+							type?: string;
+							contains(other: unknown): boolean;
+						} | null;
 					};
 					ownerDocument: {
 						createRange(): { selectNodeContents(node: unknown): void };
@@ -976,7 +981,20 @@ async function focusTextEntryTarget(
 					(!kind &&
 						!!active &&
 						(node.contains(active) || (active.isContentEditable === true && active.contains(node))));
-				if (!focused) return { refusal: kind ? ("field-unfocused" as const) : ("unfocused" as const) };
+				// A field whose focus handler opens a picker over it hands the keys to the picker, and typing follows
+				// focus there as the user's own keystrokes would. Focus handed to an ancestor (a rich editor's host)
+				// or to nothing still refuses: those keys never reach the field.
+				const pickerHeld =
+					!focused &&
+					!!active &&
+					!node.contains(active) &&
+					!active.contains(node) &&
+					(active.localName === "textarea" ||
+						(active.localName === "input" && !!active.type && textTypes.includes(active.type)) ||
+						active.isContentEditable === true);
+				if (!focused && !pickerHeld)
+					return { refusal: kind ? ("field-unfocused" as const) : ("unfocused" as const) };
+				if (pickerHeld) return { customHost: false };
 				// A control inside a custom element (a date picker) may show text its host never submits; the caller
 				// then compares the form's submitted values around the input. Walks out of shadow roots to their hosts.
 				let customHost = false;
