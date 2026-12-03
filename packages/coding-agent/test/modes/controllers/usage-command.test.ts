@@ -174,7 +174,8 @@ describe("renderUsageReports content", () => {
 			120,
 		);
 		expect(output.match(/Claude & GPT \(shared\)/g)).toHaveLength(2);
-		expect(output.match(/Gemini/g)).toHaveLength(2);
+		// Count meter rows only: the provider header legitimately reads "Gemini API key".
+		expect(output.split("\n").filter(line => line.includes("Gemini ("))).toHaveLength(2);
 	});
 
 	it("shows the current Codex plan in interactive account and reset rows without a single-account UUID", () => {
