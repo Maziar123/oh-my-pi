@@ -623,7 +623,7 @@ import {
 import { type AnthropicSlowModeLane, anthropicSlowModeLanes, formatUsageLimitLabel } from "./anthropic-slow-mode";
 import type { UsageLimitState } from "./usage-limit";
 import { limitMatchesActiveAccount, sessionActiveAccount } from "../slash-commands/helpers/active-oauth-account";
-import { lookupBuiltinSlashCommand } from "../slash-commands/builtin-registry";
+import type * as BuiltinRegistry from "../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../slash-commands/helpers/parse";
 import { resolveSubagentCommand, SUBAGENT_COMMAND_OUTPUT_TYPE } from "../slash-commands/subagent-commands";
 import {
@@ -10851,6 +10851,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #tryExecuteSubagentBuiltinCommand(text: string): Promise<boolean> {
 		const parsed = parseSlashCommand(text);
 		if (!parsed) return false;
+		const { lookupBuiltinSlashCommand }: typeof BuiltinRegistry = require("../slash-commands/builtin-registry");
 		const command = lookupBuiltinSlashCommand(parsed.name);
 		if (!command?.handle) return false;
 		if (!resolveSubagentCommand(command.name, parsed.args)) return false;
