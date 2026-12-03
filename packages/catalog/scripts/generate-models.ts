@@ -531,13 +531,48 @@ async function fetchCodexDiscoveryModels(): Promise<ModelSpec<"openai-codex-resp
 	return [...models];
 }
 
-async function generateModels(selectedProvider?: string) {
+async function generateModels(selectedProvider?: string, rebakeProviders?: readonly string[]) {
+	// Sort providers alphabetically and models within each provider by ID
+	const sortObj = <V>(o: Record<string, V>): Record<string, V> => {
+		return Object.fromEntries(
+			Object.entries(o)
+				.sort(([a], [b]) => a.localeCompare(b))
+				.map(([id, model]) => [id, model]),
+		);
+	};
 	// Retire a single provider without refreshing unrelated model rows.
 	if (selectedProvider !== undefined && isRetiredProvider(selectedProvider)) {
 		const models = { ...prevModelsJson };
 		delete models[selectedProvider];
 		await Bun.write(path.join(packageRoot, "src/models.json"), encodeModelCatalog(models));
 		console.log(`Removed ${selectedProvider} from src/models.json`);
+		return;
+	}
+	// Re-materialize bundled rows through the current rules without any fetch:
+	// each listed provider's rows rebuild via buildGeneratedModel(toModelSpec(row))
+	// — authored compatConfig survives, derived compat/thinking re-bake from the
+	// compiled rules — and every other provider passes through byte-identical.
+	// Offline and credential-free by construction: no discovery, no scores.
+	if (rebakeProviders !== undefined && rebakeProviders.length > 0) {
+		if (selectedProvider !== undefined) {
+			throw new Error("--provider and --rebake are mutually exclusive");
+		}
+		const blank = rebakeProviders.filter(provider => provider.trim() === "");
+		if (blank.length > 0) {
+			throw new Error("--rebake has empty provider name(s); pass a comma-separated provider list");
+		}
+		const models: Record<string, Record<string, Model<Api>>> = { ...prevModelsJson };
+		const unknown = rebakeProviders.filter(provider => !Object.hasOwn(models, provider));
+		if (unknown.length > 0) {
+			throw new Error(`No bundled catalog rows for provider(s): ${unknown.join(", ")}`);
+		}
+		for (const provider of rebakeProviders) {
+			models[provider] = Object.fromEntries(
+				Object.entries(models[provider]).map(([id, row]) => [id, buildGeneratedModel(toModelSpec(row))]),
+			);
+		}
+		await Bun.write(path.join(packageRoot, "src/models.json"), encodeModelCatalog(sortObj(models)));
+		console.log(`Rebaked ${rebakeProviders.join(", ")} from bundled snapshot`);
 		return;
 	}
 	// Fetch models from dynamic sources.
@@ -718,15 +753,6 @@ async function generateModels(selectedProvider?: string) {
 		}
 	}
 
-	// Sort providers alphabetically and models within each provider by ID
-	const sortObj = <V>(o: Record<string, V>): Record<string, V> => {
-		return Object.fromEntries(
-			Object.entries(o)
-				.sort(([a], [b]) => a.localeCompare(b))
-				.map(([id, model]) => [id, model]),
-		);
-	};
-
 	const modelSpecs: Record<string, Record<string, ModelSpec>> = sortObj(providers);
 	// Validated against the generated rows, not a descriptor list, so every
 	// source kind (descriptor, special discovery, models.dev, seed) is selectable
@@ -815,8 +841,11 @@ export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 }
 
 if (import.meta.main) {
-	const { values } = parseArgs({ args: Bun.argv.slice(2), options: { provider: { type: "string" } } });
-	generateModels(values.provider).catch(error => {
+	const { values } = parseArgs({
+		args: Bun.argv.slice(2),
+		options: { provider: { type: "string" }, rebake: { type: "string" } },
+	});
+	generateModels(values.provider, values.rebake?.split(",")).catch(error => {
 		console.error(error);
 		process.exitCode = 1;
 	});
