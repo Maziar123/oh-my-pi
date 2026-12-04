@@ -212,12 +212,15 @@ export class DownloadManager {
 			...(options.dir === undefined ? {} : { dir: options.dir }),
 			...(options.filename === undefined ? {} : { filename: plainFilename(options.filename) }),
 		};
-		if (this.#unclaimed.length === 0) {
+		// A relay wait lets the tab's site download freely even when a download already ended: the site may start
+		// more before the wait ends. Naming the next download is for a wait that still waits.
+		const waiting = this.#unclaimed.length === 0;
+		if (this.#relay || waiting) {
 			// A rejected `arming` nobody awaits would surface as an unhandled rejection.
 			if (signal?.aborted) throw signal.reason;
 			// The tab that pointed Chromium last resets it to the browser's default folder when it closes, so re-point it.
 			const arming = (this.#arming ??= (
-				this.#relay ? this.#armRelayWait(placement) : this.enable(this.#directory)
+				this.#relay ? this.#armRelayWait(waiting ? placement : {}) : this.enable(this.#directory)
 			).finally(() => {
 				this.#arming = undefined;
 			}));
