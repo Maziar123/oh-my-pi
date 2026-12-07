@@ -15,6 +15,7 @@ import {
 	type Message,
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -58,6 +59,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -607,6 +609,54 @@ describe("AgentSession retry fallback", () => {
 		expect(events("retry_fallback_succeeded")).toEqual([
 			{ type: "retry_fallback_succeeded", model: GPT4O, role: "default" },
 		]);
+	});
+
+	it("retries a Codex quota failure on a background result without waiting for speculative handoff", async () => {
+		const codex = bundled("openai-codex/gpt-6.2-sol");
+		const opus = "anthropic/claude-opus-5-5";
+		const failure = await AIError.finalize(
+			createCodexProviderStreamError({
+				type: "error",
+				error: { code: "usage_limit_reached", message: "The usage limit has been reached" },
+			}),
+			{ api: codex.api, provider: codex.provider, model: codex.id },
+		);
+		const handoff = Promise.withResolvers<string>();
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(() => handoff.promise);
+		const jobs = new AsyncJobManager({});
+		const { session, requested, contexts, events } = h.fallback({
+			model: codex,
+			chains: [opus],
+			settings: {
+				"compaction.enabled": true,
+				"compaction.thresholdTokens": 268_000,
+				"compaction.keepRecentTokens": 1,
+				"compaction.methodOrder": ["handoff"],
+			},
+			agent: { convertToLlm },
+			session: { agentId: "Main", asyncJobManager: jobs },
+			respond: {
+				[sel(codex)]: [
+					{ content: ["Initial answer"], usage: { input: 256_500, output: 100 } },
+					finalizedErrorStream(codex, failure),
+				],
+			},
+		});
+		try {
+			await turn(session, "Start the lead session");
+			expect(session.compactionSpeculation).toBe("running");
+
+			jobs.register("task", "Background analysis", async () => "Background analysis finished", { ownerId: "Main" });
+			await jobs.waitForOwnerJobs("Main");
+			await jobs.drainDeliveries({ filter: { ownerId: "Main" } });
+			await session.waitForIdle();
+
+			expect(requested).toEqual([sel(codex), sel(codex), opus]);
+			expect(JSON.stringify(contexts.at(-1)?.messages)).toContain("Background analysis finished");
+			expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
+		} finally {
+			handoff.resolve("## Goal\nHandle the background result");
+		}
 	});
 
 	const SOFT_TOOL_ABORT =
@@ -2996,6 +3046,27 @@ describe("AgentSession retry fallback", () => {
 				finalError: expect.stringContaining(
 					`exceeds retry.maxDelayMs (100ms). Fallback skipped for context fit: ${MINI}.`,
 				),
+			}),
+		]);
+	});
+
+	it("names the fallback skipped for context fit when the retry budget ends the saga", async () => {
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+			respond: model =>
+				sel(model) === SONNET ? { throw: "overloaded_error: provider returned error 503" } : { content: ["ok"] },
+		});
+
+		await turn(session, BIG_TEXT);
+
+		expect(requested).not.toContain(MINI);
+		expect(events("auto_retry_end")).toEqual([
+			expect.objectContaining({
+				success: false,
+				finalError: expect.stringContaining(`Fallback skipped for context fit: ${MINI}.`),
 			}),
 		]);
 	});
