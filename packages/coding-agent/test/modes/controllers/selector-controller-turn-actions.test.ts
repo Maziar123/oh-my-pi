@@ -1,7 +1,8 @@
 import { beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import type { InteractiveModeContext, ShowStatusOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { ShowStatusOptions } from "@oh-my-pi/pi-coding-agent/modes/view-model/chrome/status-notice";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { initTheme } from "../../../src/ui/theme/service";
 
@@ -91,7 +92,7 @@ describe("SelectorController turn actions", () => {
 
 		expect(h.navigateTree).toHaveBeenCalledWith("u2", REWIND);
 		expect(h.editor.submitted).toEqual(["second prompt"]);
-		expect(h.statuses.map(([message]) => message)).toEqual(["Retrying the turn"]);
+		expect(h.statuses).toEqual([]);
 	});
 
 	it("keeps an unsent draft: retry refuses instead of sending over it", async () => {

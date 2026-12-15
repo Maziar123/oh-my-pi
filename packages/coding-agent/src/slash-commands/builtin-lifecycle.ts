@@ -2,12 +2,14 @@ import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetached
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
+import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-rescope";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
 import type { InteractiveModeContext } from "../modes/types";
 import { continuesConversation } from "../modes/utils/conversation-position";
+import { feedback } from "../modes/view-model/chrome/status-notice";
 import {
 	COMPACT_MODES,
 	findCompactMode,
@@ -17,6 +19,8 @@ import {
 	type ShakeMode,
 } from "../session/compaction";
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
+import { compactionLabel } from "../session/compaction/labels";
+import { completedCompactionMethod } from "../session/compaction/presentation";
 import { localHandoff } from "../session/compaction/local-handoff";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
@@ -75,9 +79,10 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 	let failed = false;
 	const run = async (): Promise<void> => {
 		const before = runtime.session.getContextUsage?.()?.tokens;
+		const { mode, instructions } = parsed;
+		let result;
 		try {
-			const { mode, instructions } = parsed;
-			await runtime.session.compact(
+			result = await runtime.session.compact(
 				instructions,
 				runtime.signal ? { mode, signal: runtime.signal } : mode ? { mode } : undefined,
 			);
@@ -86,17 +91,29 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 			if (err instanceof CompactionCancelledError && (isInterruptReason(err.cause) || runtime.signal?.aborted)) {
 				return;
 			}
+			if (err instanceof ManualCompactionNoOpError) {
+				await runtime.output(err.message);
+				return;
+			}
+			const label = compactionLabel(mode, "pending");
+			failed = true;
+			if (err instanceof CompactionCancelledError) {
+				await runtime.output(
+					err.message === "Compaction cancelled" ? `${label} cancelled` : `${label} cancelled: ${err.message}`,
+				);
+				return;
+			}
 			const message = errorMessage(err);
 			logger.error("Compaction failed", { error: message });
-			failed = true;
-			await runtime.output(`Compaction failed: ${message}`);
+			await runtime.output(`${label} failed: ${message}`);
 			return;
 		}
 		const after = runtime.session.getContextUsage?.()?.tokens;
+		const label = compactionLabel(completedCompactionMethod(result, mode), "done");
 		await runtime.output(
 			before == null || after == null
-				? "Compaction complete."
-				: `Compaction complete. Tokens: ${before} -> ${after} (saved ${before - after}).`,
+				? `${label}.`
+				: `${label}. Tokens: ${before} -> ${after} (saved ${before - after}).`,
 		);
 	};
 	if (runtime.runCommandInBackground) {
@@ -146,7 +163,10 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			mode: parsed.mode,
 		};
 		ctx.updatePendingMessagesDisplay();
-		ctx.showStatus("Queued compaction for when the agent yields");
+		ctx.showStatus(
+			`${compactionLabel(parsed.mode, "pending", currentTheme().symbols)} queued for when the agent yields`,
+			feedback.state,
+		);
 		ctx.runYieldCompaction();
 	} else {
 		await ctx.handleCompactCommand(parsed.instructions, parsed.mode);
@@ -232,6 +252,21 @@ async function requireDirectory(resolved: string, runtime: SlashCommandRuntime):
 	return false;
 }
 
+/**
+ * A path as pasted from a shell or Finder's "Copy as Pathname": one pair of
+ * enclosing quotes goes, and outside Windows (where `\` separates) every
+ * backslash escape (`Mobile\ Documents`, `iCloud\~md\~obsidian`) is the
+ * character it escapes.
+ */
+export function shellPathArg(arg: string): string {
+	const trimmed = arg.trim();
+	const quote = trimmed[0];
+	if ((quote === '"' || quote === "'") && trimmed.length > 1 && trimmed.endsWith(quote)) {
+		return trimmed.slice(1, -1);
+	}
+	return process.platform === "win32" ? trimmed : trimmed.replace(/\\(.)/g, "$1");
+}
+
 /** `/add-dir` and `/remove-dir`: change the session's additional workspace directories and refresh the prompt. */
 function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["handle"] {
 	const add = verb === "add";
@@ -244,7 +279,7 @@ function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["ha
 				runtime,
 			);
 		}
-		const resolved = resolveToCwd(command.args, runtime.cwd);
+		const resolved = resolveToCwd(shellPathArg(command.args), runtime.cwd);
 		if (add) {
 			const missing = await requireDirectory(resolved, runtime);
 			if (missing) return missing;
@@ -263,7 +298,7 @@ function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["ha
 			await runtime.output(add ? `Already in the workspace: ${resolved}` : `Not a workspace directory: ${resolved}`);
 			return;
 		}
-		await session.refreshBaseSystemPrompt();
+		await session.proposeHeadRefresh();
 		await runtime.output(formatWorkspaceDirectories(runtime, `${add ? "Added" : "Removed"} ${changed}.`));
 	};
 }
@@ -383,7 +418,7 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 		case "clear":
 		case "reset":
 			await backend.clear(agentDir, cwd, session);
-			await session.refreshBaseSystemPrompt();
+			await session.forceHeadFold();
 			await runtime.output("Memory cleared.");
 			return;
 		case "enqueue":
@@ -536,6 +571,21 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		handleTui: handleCompactTui,
 	},
 	{
+		name: "refresh",
+		icon: "restart",
+		description: "Apply held context changes now (tools, MCP, skills, settings); breaks the prompt cache once",
+		acpDescription: "Apply held context changes now",
+		handle: async (_command, runtime) => {
+			if (!(await runtime.session.foldHead())) {
+				await runtime.output("Nothing to apply; the model already has the current context.");
+				return;
+			}
+			await runtime.output(
+				"Applied the held context changes. The next request rewrites the cached prompt (one cache break).",
+			);
+		},
+	},
+	{
 		name: "shake",
 		icon: "vibrate",
 		description: "Drop heavy content from context (tool results, large blocks)",
@@ -550,7 +600,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		handle: async (command, runtime) => {
 			const mode = parseShakeMode(command.args);
 			if (typeof mode !== "string") return usage(mode.error, runtime);
-			await runtime.output(formatShakeSummary(await runtime.session.shake(mode)));
+			const result = await runtime.session.shake(mode);
+			const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done");
+			await runtime.output(formatShakeSummary(result, label));
 		},
 		handleTui: clearThen(async (ctx, command) => {
 			const mode = parseShakeMode(command.args);

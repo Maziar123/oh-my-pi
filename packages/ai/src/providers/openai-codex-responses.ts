@@ -1,6 +1,6 @@
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import {
 	applyCodexResidencyHeader,
@@ -38,6 +38,8 @@ import type {
 	Model,
 	ProviderSessionState,
 	RawSseEvent,
+	ReasoningSummary,
+	ResponsesToolControls,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
@@ -48,6 +50,7 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 	Usage,
+	UserMessage,
 } from "../types";
 import { getPremiumServiceTierRequests, parseServiceTier, serviceTierOffersByAccount } from "../types";
 import {
@@ -57,6 +60,7 @@ import {
 	getOpenAIResponsesHistoryItems,
 	getOpenAIResponsesHistoryPayload,
 	normalizeSystemPrompts,
+	resolveCacheAffinitySessionId,
 	sanitizeOpenAIResponsesAssistantFallbackItemsForReplay,
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
@@ -80,6 +84,8 @@ import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } fro
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { notifyProviderRetry } from "../utils/retry-wait";
+import { reportProviderLatch } from "../utils/provider-latch";
+import { sendsAdditionalTools } from "../utils/tool-carry";
 import { compactGrammarDefinition } from "./grammar";
 import {
 	type CodexLiteShapedBody,
@@ -110,6 +116,7 @@ import { getOpenAICodexWebSocketEnvValue } from "./openai-codex-transport";
 import {
 	createCodexProviderSessionState,
 	getCodexProviderSessionState,
+	peekCodexProviderSessionState,
 	resetCodexWebSocketAppendState,
 } from "./openai-codex-state";
 export { setCodexAttestationProvider } from "./openai-codex-attestation";
@@ -120,6 +127,7 @@ import {
 	resolveOpenAIEffortControlState,
 } from "./openai-configuration-update";
 import type {
+	Tool as OpenAITool,
 	ResponseComputerToolCall,
 	ResponseCustomToolCall,
 	ResponseFunctionToolCall,
@@ -129,6 +137,8 @@ import type {
 	ResponseOutputMessage,
 	ResponseReasoningItem,
 	ResponseStatus,
+	ResponseVideoMetadataCall,
+	ResponseVideoReadCall,
 } from "./openai-responses-wire";
 import {
 	accumulateCustomToolCallInputDelta,
@@ -158,7 +168,9 @@ import {
 	finalizeToolCallArgumentsDone,
 	getOpenAIPromptCacheKey,
 	hasExecutableIncompleteResponsesToolCalls,
+	hasResponsesVideoItems,
 	mapOpenAIResponsesStopReason,
+	modelSupportsVideoRead,
 	normalizeOpenAIPromptCacheKey,
 	pickUnrecordedResponsesToolCalls,
 	populateResponsesUsageFromResponse,
@@ -166,12 +178,19 @@ import {
 	recordResponsesInputTransformations,
 	promoteResponsesToolUseStopReason,
 	type ResponsesCacheWriteTtlDetails,
+	type ResponsesVideoCallIds,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
 	computerCallStreamingBlock,
 	customToolCallStreamingBlock,
 	functionCallStreamingBlock,
 	scaleUsageCost,
+	videoMetadataCallMetadata,
+	videoMetadataCallStreamingBlock,
+	videoMetadataToolArgs,
+	videoReadCallMetadata,
+	videoReadCallStreamingBlock,
+	videoReadToolArgs,
 } from "./openai-shared";
 import {
 	isResponsesWebSocketProgressEvent,
@@ -179,16 +198,22 @@ import {
 	ResponsesWebSocketTransportError,
 } from "./responses-websocket-connection";
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
+import {
+	additionalToolsScopeKey,
+	isAdditionalToolsRejection,
+	planResponsesRequestTools,
+	recordResponsesToolControls,
+} from "./responses-tool-controls";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
-	reasoning?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	reasoning?: CodexRequestOptions["reasoningEffort"];
 	/**
 	 * Run with the least reasoning the model allows; takes precedence over
 	 * `reasoning`. Sends the `none` tier where the catalog's disable mode is
 	 * `none-effort`, else the model's lowest supported effort.
 	 */
 	disableReasoning?: boolean;
-	reasoningSummary?: "auto" | "concise" | "detailed" | null;
+	reasoningSummary?: ReasoningSummary | null;
 	/** Explicit `reasoning.context` replay scope. Omitted by default so Codex applies its native request policy. */
 	reasoningContext?: CodexReasoningContext;
 	textVerbosity?: "low" | "medium" | "high";
@@ -347,6 +372,8 @@ type CodexEventItem =
 	| ResponseFunctionToolCall
 	| ResponseCustomToolCall
 	| ResponseComputerToolCall
+	| ResponseVideoMetadataCall
+	| ResponseVideoReadCall
 	| ResponseOutputItem.ImageGenerationCall;
 type CodexOutputBlock =
 	| ThinkingContent
@@ -465,6 +492,8 @@ export interface CodexProviderSessionState extends ProviderSessionState {
 	metadataSessions: Map<string, CodexMetadataSessionState>;
 	/** `configuration_update` effort baselines, keyed by model + session. */
 	effortControls: Map<string, OpenAIEffortControlState<ReasoningConfig["effort"]>>;
+	/** Model scopes whose endpoint rejected `additional_tools` carry items: they redeclare their tools instead. */
+	additionalToolsRejected: Set<string>;
 }
 
 /** Request classification encoded in Codex turn metadata. */
@@ -487,7 +516,7 @@ interface CodexCompatibilityIdentity {
 	/**
 	 * Session the backend derives prompt-cache affinity from, sent in every
 	 * session header: the parent conversation's for a side request
-	 * (`parentSessionId`), else `sessionId`. Turn metadata keeps `sessionId`.
+	 * (`resolveCacheAffinitySessionId`), else `sessionId`. Turn metadata keeps `sessionId`.
 	 */
 	affinitySessionId?: string;
 	threadId: string;
@@ -742,6 +771,18 @@ interface CodexRequestContext {
 	requestMetadata?: CodexRequestMetadata;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
+	/** The tool declaration the request keeps stable, recorded on the turn's response. */
+	responsesToolControls?: ResponsesToolControls;
+	/**
+	 * Set while the body carries `additional_tools` items for tools enabled mid-conversation:
+	 * rebuilds it declaring the tools as-is, for the one retry after the endpoint rejects them.
+	 */
+	additionalToolsFallback?: CodexAdditionalToolsFallback;
+}
+
+interface CodexAdditionalToolsFallback {
+	scopeKey: string;
+	rebuild: () => Promise<{ body: RequestBody; responsesToolControls: ResponsesToolControls | undefined }>;
 }
 
 interface CodexRequestSetup {
@@ -1348,7 +1389,7 @@ function createCodexRequestContext(
 		clientMetadata: transformedBody.client_metadata,
 		parentTurnId: options?.parentTurnId,
 		compaction,
-		affinitySessionId: normalizeOpenAIPromptCacheKey(options?.parentSessionId),
+		affinitySessionId: normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options)),
 	});
 	transformedBody.client_metadata = requestMetadata.clientMetadata;
 	return {
@@ -1376,12 +1417,103 @@ async function buildCodexRequestContext(
 	options: OpenAICodexResponsesOptions | undefined,
 ): Promise<CodexRequestContext> {
 	const promptCacheKey = getOpenAIPromptCacheKey(options);
-	const transformedBody = await buildTransformedCodexRequestBody(model, context, options, promptCacheKey);
-	return createCodexRequestContext(model, transformedBody, options, {
+	const built = await buildCodexRequestBody(model, context, options, promptCacheKey);
+	const requestContext = createCodexRequestContext(model, built.body, options, {
 		isolateCompactionTransport: true,
 		startNewTurn: options?.codexCompaction ? undefined : !isCodexWithinTurnContinuation(context),
 		turnStartedAtUnixMs: options?.codexCompaction ? undefined : getCodexTurnStartedAtUnixMs(context),
 	});
+	requestContext.responsesToolControls = built.responsesToolControls;
+	if (built.carriesAdditionalTools) {
+		requestContext.additionalToolsFallback = {
+			scopeKey: codexAdditionalToolsScopeKey(model),
+			rebuild: async () => {
+				const rebuilt = await buildCodexRequestBody(model, context, options, promptCacheKey, undefined, true);
+				// Re-apply what `createCodexRequestContext` layers onto a fresh body.
+				applyCodexAccessPrograms(rebuilt.body, model, requestContext.accountId, options?.codexAccessPrograms);
+				dropUnofferedServiceTier(rebuilt.body, model, requestContext.accountId);
+				rebuilt.body.client_metadata = requestContext.transformedBody.client_metadata;
+				return { body: rebuilt.body, responsesToolControls: rebuilt.responsesToolControls };
+			},
+		};
+	}
+	return requestContext;
+}
+
+function codexAdditionalToolsScopeKey(model: Model<"openai-codex-responses">): string {
+	return additionalToolsScopeKey({
+		provider: model.provider,
+		baseUrl: model.baseUrl || CODEX_BASE_URL,
+		modelId: model.id,
+	});
+}
+
+/**
+ * Whether `error` is the endpoint rejecting the `additional_tools` items `requestContext` carries.
+ * Positions resolve against the input actually sent (a chained WebSocket frame sends only its
+ * delta); the Responses Lite leading item declares the top-level tools and never counts. HTTP
+ * errors keep their status and body; WebSocket failure events carry no HTTP status, so their
+ * `invalid_request_error` type stands for the validation status and their `param` names the field.
+ */
+function isCodexAdditionalToolsRejection(requestContext: CodexRequestContext, error: unknown): boolean {
+	if (!requestContext.additionalToolsFallback) return false;
+	const sent = requestContext.rawRequestDump.body;
+	const input =
+		typeof sent === "object" && sent !== null && "input" in sent && Array.isArray(sent.input)
+			? sent.input
+			: undefined;
+	const leadingItem = requestContext.responsesLite ? requestContext.transformedBody.input?.[0] : undefined;
+	// A stream error's `param` names the rejected field; read it as the validator's body text.
+	const captured =
+		error instanceof CodexApiError
+			? { status: error.info.status, bodyText: error.info.raw }
+			: error instanceof CodexProviderStreamError && (error.errorType ?? error.code) === "invalid_request_error"
+				? { status: 400, bodyText: error.param }
+				: undefined;
+	return isAdditionalToolsRejection(error, captured, input, leadingItem);
+}
+
+/**
+ * Rebuild the request in place without `additional_tools` carry items after the endpoint rejected
+ * them, latching the scope so the provider session's later requests declare their tools as-is.
+ * A rejection arrives before any output, so the replay is safe.
+ */
+async function dropRejectedCodexAdditionalTools(
+	model: Model<"openai-codex-responses">,
+	options: OpenAICodexResponsesOptions | undefined,
+	requestContext: CodexRequestContext,
+	error: unknown,
+	output: AssistantMessage | undefined,
+): Promise<boolean> {
+	const fallback = requestContext.additionalToolsFallback;
+	if (!fallback || !isCodexAdditionalToolsRejection(requestContext, error)) return false;
+	requestContext.additionalToolsFallback = undefined;
+	const rejected = getCodexProviderSessionState(options?.providerSessionState)?.additionalToolsRejected;
+	if (rejected && !rejected.has(fallback.scopeKey)) {
+		rejected.add(fallback.scopeKey);
+		reportProviderLatch(options, model, "additional-tools");
+	}
+	logger.warn("Codex rejected additional_tools items; retrying with tools declared as-is", {
+		model: model.id,
+		error: error instanceof Error ? error.message : String(error),
+	});
+	const rebuilt = await fallback.rebuild();
+	// Replace in place: transports and the request dump hold this object.
+	const body = requestContext.transformedBody as Record<string, unknown>;
+	for (const key of Object.keys(body)) delete body[key];
+	Object.assign(body, rebuilt.body);
+	requestContext.responsesToolControls = rebuilt.responsesToolControls;
+	if (output) recordCodexTurnToolControls(output, options, requestContext);
+	return true;
+}
+
+/** Record the request's tool declaration on its reply; a compaction response is not a transcript turn. */
+function recordCodexTurnToolControls(
+	output: AssistantMessage,
+	options: OpenAICodexResponsesOptions | undefined,
+	requestContext: CodexRequestContext,
+): void {
+	if (!options?.codexCompaction) recordResponsesToolControls(output, requestContext.responsesToolControls);
 }
 
 /**
@@ -1397,7 +1529,7 @@ function codexReasoningControls(
 	if (options?.forceReasoningOff) return { reasoningOff: true };
 	if (!options?.disableReasoning) return { reasoningEffort: options?.reasoning };
 	if (model.reasoning && model.compat.reasoningDisableMode === "none-effort") return { reasoningOff: true };
-	return { reasoningEffort: getSupportedEfforts(model)[0] };
+	return { reasoningEffort: minimumSupportedEffort(model) };
 }
 
 /** Serialize normal Codex turns and V2 compaction with the same cacheable prefix. */
@@ -1408,6 +1540,45 @@ export async function buildTransformedCodexRequestBody(
 	promptCacheKey = getOpenAIPromptCacheKey(options),
 	inputPrefix?: InputItem[],
 ): Promise<RequestBody> {
+	return (await buildCodexRequestBody(model, context, options, promptCacheKey, inputPrefix)).body;
+}
+
+/**
+ * Plan the tool declaration (`planResponsesToolControls`) and serialize the request. Normal turns
+ * and V2 compaction plan the same transcript identically, so their prefixes stay byte-equal.
+ */
+async function buildCodexRequestBody(
+	model: Model<"openai-codex-responses">,
+	sourceContext: Context,
+	options: OpenAICodexResponsesOptions | undefined,
+	promptCacheKey: string | undefined,
+	inputPrefix?: InputItem[],
+	disableAdditionalTools = false,
+): Promise<{
+	body: RequestBody;
+	responsesToolControls: ResponsesToolControls | undefined;
+	carriesAdditionalTools: boolean;
+}> {
+	const carryEnabled =
+		!disableAdditionalTools &&
+		sendsAdditionalTools(model) &&
+		getCodexProviderSessionState(options?.providerSessionState)?.additionalToolsRejected.has(
+			codexAdditionalToolsScopeKey(model),
+		) !== true;
+	const toolPlan = planResponsesRequestTools(
+		sourceContext,
+		carryEnabled,
+		options?.toolChoice,
+		// `tool_choice` may only name a top-level tool. Lite isolates the chosen tool in its leading
+		// item and forces "required", so carried tools would stay callable next to it.
+		planned =>
+			normalizeCodexToolChoice(options?.toolChoice, planned.tools ?? [], model) !== undefined &&
+			!(resolveCodexResponsesLite(options?.responsesLite) && planned.messages !== sourceContext.messages),
+	);
+	const context = toolPlan.context;
+	const carriesAdditionalTools = context.messages.some(
+		message => message.role === "developer" && message.additionalTools !== undefined,
+	);
 	const input = convertMessages(model, context);
 	const params: RequestBody = {
 		model: model.requestModelId ?? model.id,
@@ -1427,7 +1598,11 @@ export async function buildTransformedCodexRequestBody(
 	applyOpenAIServiceTier(params, options?.serviceTier, model);
 	const hasDeclaredTools = (context.tools?.length ?? 0) > 0;
 	if (hasDeclaredTools) {
-		params.tools = convertOpenAICodexResponsesTools(context.tools ?? [], model);
+		params.tools = convertOpenAICodexResponsesTools(
+			context.tools ?? [],
+			model,
+			hasResponsesVideoItems(params.input as ResponseInput | undefined),
+		);
 	}
 	// Native `additional_tools` items never land in `context.tools`, but they still
 	// reach the upstream. A caller constraint has to travel with them.
@@ -1457,7 +1632,7 @@ export async function buildTransformedCodexRequestBody(
 
 	const body = await transformRequestBody(params, model, codexOptions, { developerMessages });
 	applyCodexStableEffort(model, body, options);
-	return body;
+	return { body, responsesToolControls: toolPlan.record, carriesAdditionalTools };
 }
 
 /**
@@ -1485,6 +1660,9 @@ function applyCodexStableEffort(
 		sessionId,
 		normalizeOpenAIPromptCacheKey(options?.parentSessionId),
 		options?.forkEffortControls,
+		options?.parentProviderSessionState
+			? peekCodexProviderSessionState(options.parentProviderSessionState)?.effortControls
+			: providerState.effortControls,
 	);
 	const lowest = options?.minimizeEffort ? lowestCodexWireEffort(model) : undefined;
 	body.reasoning = {
@@ -1498,6 +1676,7 @@ async function openInitialCodexEventStream(
 	options: OpenAICodexResponsesOptions | undefined,
 	requestSetup: CodexRequestSetup,
 	requestContext: CodexRequestContext,
+	output?: AssistantMessage,
 ): Promise<{
 	eventStream: AsyncGenerator<Record<string, unknown>>;
 	requestBodyForState: RequestBody;
@@ -1552,7 +1731,12 @@ async function openInitialCodexEventStream(
 	try {
 		return await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	} catch (error) {
-		if (!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) throw error;
+		if (
+			!(await dropRejectedCodexAdditionalTools(model, options, requestContext, error, output)) &&
+			!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)
+		) {
+			throw error;
+		}
 		return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	}
 }
@@ -2001,6 +2185,8 @@ function createOutputBlockForItem(item: CodexEventItem): CodexOutputBlock | null
 	}
 	if (item.type === "function_call") return functionCallStreamingBlock(item, item.name);
 	if (item.type === "computer_call") return computerCallStreamingBlock(item);
+	if (item.type === "video_metadata_call") return videoMetadataCallStreamingBlock(item);
+	if (item.type === "video_read_call") return videoReadCallStreamingBlock(item);
 	if (item.type === "custom_tool_call") return customToolCallStreamingBlock(item);
 	return null;
 }
@@ -2562,6 +2748,50 @@ class CodexStreamProcessor {
 			return;
 		}
 
+		if (item.type === "video_metadata_call") {
+			const toolCall: ToolCall = {
+				type: "toolCall",
+				id: encodeResponsesToolCallId(item.call_id, item.id),
+				name: "video_read",
+				arguments: videoMetadataToolArgs(item),
+				providerMetadata: videoMetadataCallMetadata(item),
+			};
+			let resolvedContentIndex = contentIndex;
+			if (block?.type === "toolCall") {
+				block.id = toolCall.id;
+				block.arguments = toolCall.arguments;
+				block.providerMetadata = toolCall.providerMetadata;
+				clearStreamingPartialJson(block);
+			} else {
+				output.content.push(toolCall);
+				resolvedContentIndex = output.content.length - 1;
+			}
+			endToolCall(toolCall, resolvedContentIndex);
+			return;
+		}
+
+		if (item.type === "video_read_call") {
+			const toolCall: ToolCall = {
+				type: "toolCall",
+				id: encodeResponsesToolCallId(item.call_id, item.id),
+				name: "video_read",
+				arguments: videoReadToolArgs(item),
+				providerMetadata: videoReadCallMetadata(item),
+			};
+			let resolvedContentIndex = contentIndex;
+			if (block?.type === "toolCall") {
+				block.id = toolCall.id;
+				block.arguments = toolCall.arguments;
+				block.providerMetadata = toolCall.providerMetadata;
+				clearStreamingPartialJson(block);
+			} else {
+				output.content.push(toolCall);
+				resolvedContentIndex = output.content.length - 1;
+			}
+			endToolCall(toolCall, resolvedContentIndex);
+			return;
+		}
+
 		if (item.type === "custom_tool_call") {
 			const partial = block?.type === "toolCall" ? block[kStreamingPartialJson] : undefined;
 			const rawInput = partial && partial.length > 0 ? partial : (item.input ?? "");
@@ -2699,6 +2929,9 @@ class CodexStreamProcessor {
 			// No successor is coming: send this request explicitly, steering
 			// input included as ordinary history.
 			await this.#reopenWebSocketStream(this.runtime.websocketState);
+			return true;
+		}
+		if (await this.#tryDropRejectedAdditionalTools(error)) {
 			return true;
 		}
 		if (await this.#tryDropRejectedAccessPrograms(error)) {
@@ -2864,6 +3097,19 @@ class CodexStreamProcessor {
 		return true;
 	}
 
+	/** Replay the request with its tools declared as-is after the backend rejected its `additional_tools` items. */
+	async #tryDropRejectedAdditionalTools(error: unknown): Promise<boolean> {
+		if (
+			hasVisibleAssistantContent(this.output) ||
+			this.options?.signal?.aborted ||
+			!(await dropRejectedCodexAdditionalTools(this.model, this.options, this.requestContext, error, this.output))
+		) {
+			return false;
+		}
+		await this.#replayRebuiltRequest();
+		return true;
+	}
+
 	/**
 	 * Replay the request without `access_programs` after the backend rejected the
 	 * requested cyber program (see `openai-codex/access-programs.ts`). A
@@ -2882,6 +3128,12 @@ class CodexStreamProcessor {
 		) {
 			return false;
 		}
+		await this.#replayRebuiltRequest();
+		return true;
+	}
+
+	/** Discard the failed attempt and send the (rebuilt) request again on the same transport. */
+	async #replayRebuiltRequest(): Promise<void> {
 		this.#closeOpenBlocksForReplay();
 		const websocketState = this.requestContext.websocketState;
 		if (websocketState) resetCodexWebSocketAppendState(websocketState);
@@ -2894,7 +3146,6 @@ class CodexStreamProcessor {
 		} else {
 			await this.#reopenSseStream(websocketState);
 		}
-		return true;
 	}
 
 	/**
@@ -3219,7 +3470,14 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 
 		try {
 			requestContext = await buildCodexRequestContext(model, context, options);
-			const initialTransport = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
+			recordCodexTurnToolControls(output, options, requestContext);
+			const initialTransport = await openInitialCodexEventStream(
+				model,
+				options,
+				requestSetup,
+				requestContext,
+				output,
+			);
 			const runtime = new CodexStreamRuntime({
 				...initialTransport,
 				websocketState: requestContext.websocketState,
@@ -4391,6 +4649,14 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	const customCallIds = new Set<string>();
 	const knownCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
+	const videoCallIds: ResponsesVideoCallIds = { metadata: new Set<string>(), read: new Set<string>() };
+	const pendingToolResultMedia: ResponseInputContent[] = [];
+	// Carried items declaring `video_read`, re-converted once the input is known to hold video.
+	const videoReadCarriers: { item: { tools: OpenAITool[] }; tools: Tool[] }[] = [];
+	const flushPendingToolResultMedia = (): void => {
+		if (pendingToolResultMedia.length === 0) return;
+		messages.push({ role: "user", content: pendingToolResultMedia.splice(0) });
+	};
 	/** Records the tool-call ids replayed native history items carry, so rebuilt calls and outputs pair with them. */
 	const recordReplayCallIds = (items: ResponseInput): void => {
 		for (const item of items) {
@@ -4398,6 +4664,14 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				customCallIds.add(item.call_id);
 			}
 			if (item.type === "computer_call") computerCallIds.add(item.call_id);
+			if (item.type === "video_metadata_call") {
+				videoCallIds.metadata.add(item.call_id);
+				knownCallIds.add(item.call_id);
+			}
+			if (item.type === "video_read_call") {
+				videoCallIds.read.add(item.call_id);
+				knownCallIds.add(item.call_id);
+			}
 			if ((item.type === "function_call" || item.type === "custom_tool_call") && item.call_id) {
 				knownCallIds.add(item.call_id);
 			}
@@ -4405,6 +4679,20 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	};
 
 	for (const msg of transformedMessages) {
+		if (msg.role !== "toolResult") flushPendingToolResultMedia();
+		if (msg.role === "developer" && msg.additionalTools) {
+			// Same payloads as top-level `tools`; the wire type only spells `strict` as `boolean | null`.
+			const item = {
+				type: "additional_tools" as const,
+				role: "developer" as const,
+				tools: convertOpenAICodexResponsesTools(msg.additionalTools, model) as OpenAITool[],
+			};
+			if (msg.additionalTools.some(tool => tool.native?.type === "video_read")) {
+				videoReadCarriers.push({ item, tools: msg.additionalTools });
+			}
+			messages.push(item);
+			continue;
+		}
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider) as
@@ -4470,6 +4758,10 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 							true,
 							undefined,
 							computerCallIds,
+							false,
+							false,
+							undefined,
+							videoCallIds,
 						);
 						rawReplayItems.push(...rebuilt);
 					}
@@ -4498,6 +4790,10 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				true,
 				undefined,
 				computerCallIds,
+				false,
+				false,
+				undefined,
+				videoCallIds,
 			);
 			const outputItems = suppressHiddenEmptyFallback
 				? sanitizeOpenAIResponsesAssistantFallbackItemsForReplay(convertedOutputItems)
@@ -4520,10 +4816,20 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				customCallIds,
 				true,
 				computerCallIds,
+				videoCallIds,
+				pendingToolResultMedia,
 			);
 		}
 
 		msgIndex += 1;
+	}
+	flushPendingToolResultMedia();
+	// `video_read` is declared only when the input holds video, which is known once it is built:
+	// a carried `video_read` must still reach the model then.
+	if (videoReadCarriers.length > 0 && hasResponsesVideoItems(messages)) {
+		for (const carrier of videoReadCarriers) {
+			carrier.item.tools = convertOpenAICodexResponsesTools(carrier.tools, model, true) as OpenAITool[];
+		}
 	}
 
 	return messages;
@@ -4531,9 +4837,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 
 function normalizeInputMessageContent(
 	model: Model<"openai-codex-responses">,
-	content:
-		| string
-		| Array<{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string; url?: string }>,
+	content: UserMessage["content"],
 ): ResponseInputContent[] {
 	// gpt-5.x codex rejects reserved Harmony control-token spellings in input
 	// data; escape the transport copy of untrusted user text so ordinary docs or
@@ -4551,6 +4855,8 @@ function normalizeInputMessageContent(
 			model.input.includes("image"),
 			model.compat.supportsImageDetailOriginal,
 			escapeControlTokens,
+			model.input.includes("audio"),
+			modelSupportsVideoRead(model),
 		) ?? []
 	);
 }
@@ -4560,6 +4866,7 @@ export { convertMessages as convertCodexResponsesMessages };
 
 type CodexToolPayload =
 	| { type: "computer"; name?: never }
+	| { type: "video_read"; execution: "client" | "server"; name?: never }
 	| {
 			type: "function";
 			name: string;
@@ -4578,10 +4885,19 @@ type CodexToolPayload =
 export function convertOpenAICodexResponsesTools(
 	tools: Tool[],
 	model: Model<"openai-codex-responses">,
+	includeVideoRead = false,
 ): CodexToolPayload[] {
 	const allowFreeform = model.applyPatchToolType === "freeform";
 	const payloads: CodexToolPayload[] = [];
+	let emittedVideoRead = false;
 	for (const tool of tools) {
+		if (tool.native?.type === "video_read") {
+			if (modelSupportsVideoRead(model) && includeVideoRead && !emittedVideoRead) {
+				emittedVideoRead = true;
+				payloads.push({ type: "video_read", execution: tool.native.execution });
+			}
+			continue;
+		}
 		// Subscription models default to the function fallback. Explicit metadata
 		// remains authoritative for future Codex endpoints that implement GA computer use.
 		if (tool.native?.type === "computer" && model.supportsComputerUse === true) {
@@ -4645,14 +4961,27 @@ class CodexWhitespaceToolCallLoopError extends Error {
 
 class CodexProviderStreamError extends Error {
 	readonly retryable: boolean;
+	/** The most specific failure identifier: the error's `code`, else its `type`. */
 	readonly code?: string;
+	/** The error's category (`invalid_request_error`), kept apart from its specific `code`. */
+	readonly errorType?: string;
+	/** The request field the error names (`input[3].tools[0]`). */
+	readonly param?: string;
 	readonly headers?: HeadersLike;
 
-	constructor(message: string, retryable: boolean, code?: string, headers?: HeadersLike) {
+	constructor(
+		message: string,
+		retryable: boolean,
+		code?: string,
+		headers?: HeadersLike,
+		detail?: { errorType?: string; param?: string },
+	) {
 		super(message);
 		this.name = "CodexProviderStreamError";
 		this.retryable = retryable;
 		this.code = code;
+		this.errorType = detail?.errorType;
+		this.param = detail?.param;
 		this.headers = headers;
 	}
 }
@@ -4666,6 +4995,7 @@ const innerErrorDetailSchema = type({
 	"code?": optionalCodexString,
 	"type?": optionalCodexString,
 	"message?": optionalCodexString,
+	"param?": optionalCodexString,
 });
 
 const codexErrorDetailSchema = type("unknown").pipe(raw => {
@@ -4743,6 +5073,10 @@ export function createCodexProviderStreamError(rawEvent: Record<string, unknown>
 		isRetryableCodexFailureEvent(rawEvent),
 		code || undefined,
 		headers,
+		{
+			errorType: nestedError?.type,
+			param: nestedError?.param,
+		},
 	);
 }
 

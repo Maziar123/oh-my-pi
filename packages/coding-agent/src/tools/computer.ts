@@ -28,6 +28,7 @@ import { renderFunctionRun, renderStatusCallChain } from "./run-code";
 import { ToolError, throwIfAborted } from "./tool-errors";
 import { clampTimeout } from "./tool-timeouts";
 import {
+	cfgComputerAgentCursor,
 	cfgComputerTakeover,
 	cfgComputerDisplay,
 	cfgComputerEnabled,
@@ -181,18 +182,23 @@ export function computerApproval(args: unknown): ToolApprovalDecision {
 }
 
 /**
- * Computer prompts rendered for who decides takeover (the model, under the default `computer.takeover` modes, or
- * omp, under `foreground` and `always`) and whether the act helpers are on. Each template's four variants are
- * rendered once, at index `(ompTakeover ? 2 : 0) + (act ? 1 : 0)`.
+ * Computer prompts rendered per `computer.takeover` mode and act setting; `ompTakeover` says whether omp (under
+ * `foreground` and `always`) rather than the model decides takeover. Each template renders once per combination.
  */
 const computerPromptRenders = new Map<string, (string | undefined)[]>();
+const COMPUTER_TAKEOVER_MODES: readonly ComputerSessionSnapshot["takeover"][] = [
+	"fallback",
+	"foreground",
+	"always",
+	"refuse",
+];
 
 function renderComputerPrompt(template: string, mode: ComputerSessionSnapshot["takeover"], act: boolean): string {
 	const ompTakeover = !modelChoosesTakeover(mode);
 	let renders = computerPromptRenders.get(template);
 	if (!renders) computerPromptRenders.set(template, (renders = []));
-	const slot = (ompTakeover ? 2 : 0) + (act ? 1 : 0);
-	return (renders[slot] ??= prompt.render(template, { ompTakeover, act }));
+	const slot = COMPUTER_TAKEOVER_MODES.indexOf(mode) * 2 + (act ? 1 : 0);
+	return (renders[slot] ??= prompt.render(template, { ompTakeover, takeover: mode, act }));
 }
 
 /** Create the enabled-only computer host prelude for one tool session. */
@@ -222,7 +228,13 @@ export function createComputerPrelude(
 				isActEnabled(session),
 			);
 		},
-		inlineDocumentation: true,
+		get firstCallDocumentation() {
+			return renderComputerPrompt(
+				computerPreludeAssets.firstCallDocumentation,
+				cfgComputerTakeover.get(session.settings),
+				isActEnabled(session),
+			);
+		},
 		javascript: computerPreludeAssets.javascript,
 		python: computerPreludeAssets.python,
 		exports: ["computer"],
@@ -252,10 +264,12 @@ function describeComputerCall(parameters: unknown): string | undefined {
 	if (parsed instanceof type.errors) return undefined;
 	switch (parsed.action) {
 		case "call":
-			// Text `type`, `setValue` and `clipboard.write` enter is their first argument.
-			return `desktop.${renderStatusCallChain(parsed.chain, step =>
-				step.method === "type" || step.method === "setValue" || step.method === "clipboard.write" ? 0 : undefined,
-			)}`;
+			return `desktop.${renderStatusCallChain(parsed.chain, step => {
+				if (step.method === "paste") return 1; // options include the exact paste contents
+				return step.method === "type" || step.method === "setValue" || step.method === "clipboard.write"
+					? 0
+					: undefined;
+			})}`;
 		case "run":
 			return `run(${parsed.fn !== undefined ? "fn" : (parsed.code?.trim().split("\n", 1)[0] ?? "")})`;
 		case "act":
@@ -354,7 +368,8 @@ function computerCaller(
 	};
 }
 
-const COMPUTER_RUN_SCOPE: readonly string[] = ["desktop", "wait", "assert"];
+/** Names a `computer.run(fn)` function receives; `computer` is the run's `desktop` under the name models also write. */
+const COMPUTER_RUN_SCOPE: readonly string[] = ["desktop", "computer", "wait", "assert"];
 
 function resolveComputerRunCode(params: ComputerRunParams | ComputerCallParams): string {
 	if (params.action === "call") return renderComputerCall(params.chain);
@@ -375,6 +390,7 @@ function buildComputerSnapshot(session: ToolSession, readOnly: boolean): Compute
 		captureMaxWidth: cap(cfgComputerMaxWidth.get(session.settings), COORDINATE_SAFE_MAX_CAPTURE_WIDTH),
 		captureMaxHeight: cap(cfgComputerMaxHeight.get(session.settings), COORDINATE_SAFE_MAX_CAPTURE_HEIGHT),
 		display: cfgComputerDisplay.get(session.settings),
+		agentCursor: cfgComputerAgentCursor.get(session.settings),
 		readOnly,
 		takeover: cfgComputerTakeover.get(session.settings),
 		displayTurn: computerTurnInFlight(session.getEvalKernelOwnerId?.() ?? undefined),
@@ -398,7 +414,11 @@ async function runComputer(
 	throwIfAborted(signal);
 
 	const details: ComputerPreludeDetails = {
-		code,
+		// Executable direct-call code includes the reviewed paste contents; keep it out of result details as well as status.
+		code:
+			params.action === "call" && params.chain.some(step => step.method === "paste")
+				? `desktop.${renderStatusCallChain(params.chain, step => (step.method === "paste" ? 1 : undefined))}`
+				: code,
 		readOnly: snapshot.readOnly,
 		screenshots: run.screenshots,
 		error: run.error,

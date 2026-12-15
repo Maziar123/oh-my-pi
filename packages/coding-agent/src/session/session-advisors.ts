@@ -4,7 +4,6 @@ import {
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
-	AppendOnlyContextManager,
 	type CompactionSummaryMessage,
 	resolveTelemetry,
 	type StreamFn,
@@ -1471,7 +1470,6 @@ export class SessionAdvisors {
 				? `${primaryProviderSessionId}-advisor-${slug}`
 				: `${primaryProviderSessionId}-advisor`;
 			const advisorProviderSessionId = this.#advisorProviderSessionId(slug);
-			const appendOnlyContext = new AppendOnlyContextManager();
 
 			// Thread the primary's telemetry into the advisor loop so the advisor
 			// model's GenAI spans + usage/cost hooks fire stamped with the local advisor
@@ -1585,7 +1583,6 @@ export class SessionAdvisors {
 					thinkingLevel: toReasoningEffort(advisorThinkingLevel),
 					tools: advisorLoopTools,
 				},
-				appendOnlyContext,
 				sessionId: advisorProviderSessionId,
 				promptCacheKey: advisorPromptCacheKey,
 				providerSessionState: this.#host.providerSessionState,
@@ -1637,6 +1634,8 @@ export class SessionAdvisors {
 			});
 			advisorAgent.setDisableReasoning(shouldDisableReasoning(advisorThinkingLevel));
 			advisorAgent.setModelResolver(model => this.#host.modelRegistry.fitContextWindow(model, this.#host.settings));
+			// Pin the advisor's own request head: its tool slate and model are final here.
+			advisorAgent.commitWireTools();
 			let advisorReviewStopped = false;
 			// Where the running review's messages begin; mid-review compaction moves it.
 			let advisorReviewStart = 0;
@@ -1658,6 +1657,14 @@ export class SessionAdvisors {
 				if (signal?.aborted) return;
 				advisorLoopGuard.recordTurn(messages, context);
 				if (!signal || !context?.willContinue || advisorReviewStopped) return;
+				// A long review reaches no new review, where the advisor's primary is otherwise restored
+				// once its cooldown ends, so check where a tool batch leads into a new turn, before the
+				// history is fitted below. Not when the next request continues this turn (after a
+				// `pause_turn` reply, a cut-off reply), and a review still recovering on the fallback
+				// finishes there, as the session skips an open retry.
+				if (!context.continuesTurn && !advisorRef.retryFallbackPendingSuccess) {
+					await this.#maybeRestoreAdvisorRetryFallbackPrimary(advisorRef, signal);
+				}
 				// Drain-time maintenance cannot bound one long review: its reads keep
 				// growing the context, so check again before every continuing call.
 				// One compaction attempt per review: afterwards only earlier reviews'
@@ -1717,7 +1724,7 @@ export class SessionAdvisors {
 					advisorLoopGuard.reset();
 					advisorReviewStopped = false;
 					advisorAgent.reset();
-					appendOnlyContext.log.clear();
+					advisorAgent.commitWireTools();
 				},
 				rollbackTo: count => {
 					// Drop the failed user batch + synthetic assistant-error turn
@@ -1734,7 +1741,6 @@ export class SessionAdvisors {
 							summary.advisorUsageAnchorStartIndex = count;
 						}
 					}
-					appendOnlyContext.resetSyncCursor();
 					advisorAgent.state.error = undefined;
 				},
 				state: advisorAgent.state,
@@ -2163,7 +2169,7 @@ export class SessionAdvisors {
 		advisor.agent.setModel(model);
 		advisor.agent.setThinkingLevel(toReasoningEffort(nextThinkingLevel));
 		advisor.agent.setDisableReasoning(shouldDisableReasoning(nextThinkingLevel));
-		advisor.agent.appendOnlyContext?.invalidateForModelChange();
+		advisor.agent.commitWireTools();
 		advisor.model = model;
 		advisor.thinkingLevel = nextThinkingLevel;
 		return nextThinkingLevel;
@@ -3486,7 +3492,7 @@ export class SessionAdvisors {
 		if (this.#advisors.length === 0) return null;
 		const dump = (a: ActiveAdvisor): string =>
 			options?.compact
-				? formatSessionHistoryMarkdown(a.agent.state.messages)
+				? formatSessionHistoryMarkdown(a.agent.state.messages, { audience: "human" })
 				: formatSessionDumpText({
 						messages: a.agent.state.messages,
 						systemPrompt: a.agent.state.systemPrompt,

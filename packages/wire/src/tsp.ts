@@ -152,6 +152,8 @@ export interface TspSpan {
 	status?: TspTrayStatus;
 	/** A card shown while the pointer rests on an `md` mark (`marks.{i}`), as {@link TspCommonProps.hovercard}. */
 	hovercard?: TspPropNode;
+	/** On an `md` mark labeling a collapsed paste: its whole text, which a click on the mark shows (Tern: read-only in its draft editor). */
+	expansion?: string;
 }
 
 /** Text given either as one plain string or as styled spans. */
@@ -180,6 +182,8 @@ export type TspMenuEntry =
 			detail?: string;
 			disabled?: boolean | string;
 			danger?: boolean;
+			/** Leaves the row out; `{ id: "copy", hidden: true }` leaves out the Copy Tern adds. */
+			hidden?: boolean;
 	  };
 
 /** Props every node accepts. */
@@ -202,7 +206,7 @@ export interface TspCommonProps {
 		dblclick?: TspAction;
 		menu?: readonly TspMenuEntry[];
 		hold?: readonly TspMenuEntry[];
-		/** Runs on every press starting outside the node (and outside the dock's composer). */
+		/** Runs on a press outside the node and the dock composer. Inputs and editors use a completed outside click, including in the composer. */
 		outside?: TspAction;
 		/**
 		 * What throwing the node does: a pointer (mouse, pen, finger) drags it, the node following and tilting
@@ -369,6 +373,8 @@ export interface TspFleetTarget {
  * started nothing else since; `working` otherwise.
  */
 export type TspTrayMain = "idle" | "working" | "waiting";
+/** One of the terminal's own composer-bar chips: the working directory, the checkout, its pull request. */
+export type TspHostChip = "place" | "git" | "pull";
 export interface TspRowProps {
 	gap?: TspSpace;
 	align?: "start" | "center" | "baseline" | "end" | "stretch";
@@ -401,6 +407,8 @@ export interface TspRowProps {
 	target?: TspFleetTarget;
 	/** On `omp.tape.span`: the tool the call ran (`read`, `bash`); absent on a result or a job's life. */
 	tool?: string;
+	/** On a composer's bar (`omp.composer.bar`): which of the terminal's own chips it shows; absent: all of them. */
+	hostChips?: readonly TspHostChip[];
 }
 export interface TspCardProps {
 	/** Header content, inline. */
@@ -419,7 +427,7 @@ export interface TspCardProps {
 	/** `bare`: no ring, fill or insets — a plain head row over the body, for grouped/compact presentations inside another frame. */
 	variant?: "bare";
 	/** An attachment chip (`omp.composer.chip`): what it attaches. */
-	kind?: "image" | "video" | "paste";
+	kind?: "image" | "video" | "audio" | "paste";
 	/** A pasted-text chip (`omp.composer.chip`): the full pasted text. */
 	expansion?: string;
 }
@@ -561,6 +569,8 @@ export interface TspDiffProps {
 	mode?: "unified" | "split" | "auto";
 	/** Long lines wrap inside their rows (absent: `true`); `false` keeps a line per row, scrolled sideways together. */
 	wrap?: boolean;
+	/** The diff is still arriving: `auto` stays unified until it is complete, so a late long line never flips it. */
+	stream?: boolean;
 }
 export interface TspAnsiProps {
 	/** Raw terminal output (SGR, OSC 8, `\r`, `\b` allowed). */
@@ -1343,11 +1353,13 @@ export interface TspAgentProps {
 
 /**
  * A thinking-effort glyph: a small ring that fills rung by rung with the level and
- * turns into a flickering fireball at `max`. Leaf; the terminal draws everything.
+ * turns into a flickering fireball at `max`. `persistent` uses a separate infinity glyph.
  */
 export interface TspEffortProps {
-	/** `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; anything else (e.g. `auto`) draws an empty dashed ring. */
+	/** Unresolved levels, including `auto`, draw an empty dashed ring. */
 	level: string;
+	/** Selectable levels for a native composer menu, including `auto` and `off`. */
+	levels?: readonly string[];
 }
 
 /**
@@ -1360,6 +1372,17 @@ export interface TspMeterMark {
 	tone?: TspTone;
 	title?: string;
 	icon?: string;
+	/** Clicking the mark sends this action (for the meter's node) instead of the meter's own `click`. */
+	act?: string;
+}
+
+/** One stacked part of a meter (a share of a context breakdown). */
+export interface TspMeterPart {
+	value: number;
+	token?: string;
+	label?: string;
+	/** Cross-hatched: reserved, estimated, or about to go. */
+	hatch?: boolean;
 }
 
 /** A value drawn as a bar, ring, block grid or wave (§8.2): context %, usage windows, agent context, a call's voice. */
@@ -1368,10 +1391,12 @@ export interface TspMeterProps {
 	value: number | null;
 	/** `wave`: bars that swing with the value, animated by the host (a live voice or audio level); terminals and older hosts draw a bar. */
 	style?: "bar" | "ring" | "blocks" | "wave";
+	/** `wave` only: static normalized waveform peaks (`0–1`) drawn as mirrored bars instead of a live level swing. */
+	peaks?: readonly number[];
 	/** `blocks` only: exactly this many cells in one row, `round(value × steps)` of them filled (e.g. the effort chip's fallback meter). */
 	steps?: number;
 	/** Stacked parts instead of one fill (context breakdown); values sum to ≤ 1. */
-	parts?: readonly { value: number; token?: string; label?: string; hatch?: boolean }[];
+	parts?: readonly TspMeterPart[];
 	marks?: readonly TspMeterMark[];
 	/** Tone switches: at or above `warn` → warning, `bad` → error. */
 	thresholds?: { warn?: number; bad?: number };
@@ -1630,6 +1655,8 @@ export interface TspOpen {
 	title?: string;
 	role?: string;
 	adopt?: boolean;
+	/** A `screen` surface Tern draws in place of the live inline one (terminal feature `inline`). */
+	inline?: boolean;
 }
 
 /** Verb `x`: close a surface. */

@@ -4,8 +4,10 @@
  * or nothing while it has nothing to show.
  */
 import { pathToFileURL } from "node:url";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { StatusLineSegmentId } from "../../config/status-line-schema";
@@ -15,6 +17,7 @@ import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
 import type { SessionSpend } from "../../session/session-entries";
 import { sessionSpend, spendSinceFork } from "../../session/session-spend";
+import type { ComposerDraftMode } from "../composer/composer";
 import type { StatusFacts } from "./facts";
 import {
 	billingSummary,
@@ -146,6 +149,31 @@ function modelLabel(facts: StatusFacts, options: StatusLineSegmentOptions["model
 
 const ADVISOR_COLORS = { error: "error", quota_exhausted: "warning", running: "success", idle: "dim" } as const;
 
+/**
+ * The draft's mode in its color, in the brand's place: a shell's language icon (dimmed for a `!!` or
+ * `$$` run kept from the model), `btw`, a tangent's branch and id. Terminal-only: Tern buds the
+ * composer's mode chip instead.
+ */
+export function draftModeView(draft: ComposerDraftMode): SegView {
+	if (draft.kind === "tangent") {
+		return {
+			spans: [span(draft.id, "accent")],
+			look: {
+				pieces: [
+					{ icon: "branch", s: "accent" },
+					{ t: draft.id, s: "accent" },
+				],
+			},
+			icon: "branch",
+		};
+	}
+	if (draft.kind === "btw") return { spans: [span("btw", "btwMode")], look: { pieces: [{ t: "btw", s: "btwMode" }] } };
+	const s = draft.excluded ? `${draft.kind}Mode faint` : `${draft.kind}Mode`;
+	const icon = draft.kind === "python" ? "lang.python" : "lang.shell";
+	return { spans: [span(draft.kind, s)], look: { pieces: [{ icon, s, space: "none" }] }, icon };
+}
+
+/** The brand; a viewed subagent's ghost and id, else the draft's mode, take its place. */
 function piSeg(input: SegInput): SegView {
 	const { facts } = input;
 	if (facts.focusedAgentId) {
@@ -160,6 +188,7 @@ function piSeg(input: SegInput): SegView {
 			"warning",
 		);
 	}
+	if (facts.draft && !nativeRendering()) return draftModeView(facts.draft);
 	const profile = input.options.pi?.showProfile !== false && facts.profile ? sanitizeStatusText(facts.profile) : "";
 	const working = facts.turnStartedAt !== undefined;
 	const piece: LookPiece = {
@@ -198,7 +227,10 @@ function modelSeg(input: SegInput): SegView {
 	const pieces: LookPiece[] = [];
 	if (thinking.length > 0 && compact) {
 		const resolved = facts.autoThinking ? facts.autoResolvedLevel : undefined;
-		pieces.push({ ...thinking[0], lead: true, space: resolved ? "none" : "after" });
+		// `thinkingPieces` marks a pinned level `space: "none"` for the separate
+		// suffix; here the icon leads the model name, so it — and the auto marker
+		// beside it — keep the usual separator instead of touching.
+		pieces.push({ ...thinking[0], lead: true, space: "after" });
 		if (resolved) {
 			pieces.push({
 				icon: resolved === "off" ? "status.disabled" : `thinking.${resolved}`,
@@ -234,8 +266,8 @@ function modelSeg(input: SegInput): SegView {
 
 /** Theme token of a thinking level's color. */
 function thinkingToken(level: string): string {
-	const known = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-	return known.includes(level) ? `thinking${level[0]!.toUpperCase()}${level.slice(1)}` : "muted";
+	const color = thinkingColor(level);
+	return color === "thinkingOff" && level !== "off" ? "muted" : color;
 }
 
 function loopLimit(limit: NonNullable<StatusFacts["loop"]>["limit"], now: number): string | undefined {
@@ -319,6 +351,17 @@ function modeSeg(input: SegInput): SegView | null {
 				{ t: "Vibe", s: accent },
 			],
 			"agents",
+		);
+	}
+	if (facts.precise) {
+		return view(
+			input,
+			[span("Precise", nativeAccent(input, "accent"))],
+			[
+				{ icon: "precise", s: accent },
+				{ t: "Precise", s: accent },
+			],
+			"precise",
 		);
 	}
 	const loop = facts.loop;
@@ -512,6 +555,12 @@ function contextSeg(input: SegInput): SegView {
 		const auto: TspSpan = { t: ` ${glyph(input, "icon.auto")}`, s: lit ? nativeAccent(input, "accent") : color };
 		spans.push(speculation === "running" ? { ...auto, fx: "pulse" } : auto);
 	}
+	if (facts.pendingCompaction) {
+		// A compaction is queued for the next send (the gauge marks its target instead when it carries the context).
+		const shrink = ` ${glyph(input, "context.shrink")}`;
+		spans.push(span(shrink, "accent"));
+		pieces.push({ t: shrink, s: "accent" });
+	}
 	return view(input, spans, pieces, "context", contextTone(level));
 }
 
@@ -564,7 +613,13 @@ function usageSeg(input: SegInput): SegView | null {
 	if (quota.fiveHour) window("5h", quota.fiveHour.percent, quota.fiveHour.resetMinutes, "m", false);
 	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, "m", false);
 	if (quota.sevenDay) window("7d", quota.sevenDay.percent, quota.sevenDay.resetHours, "h", false);
-	if (quota.monthly) window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
+	if (quota.monthly && input.facts.model?.provider === "google-ai-ultra") {
+		const percent = Math.round(quota.monthly.percent * 10) / 10;
+		const color = percent >= 95 ? "error" : percent >= 80 ? "warning" : "muted";
+		groups.push([span(`${percent}% used`, color)]);
+	} else if (quota.monthly) {
+		window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
+	}
 	if (limited) {
 		const spans = [
 			span("limited "),
@@ -784,8 +839,11 @@ export function segmentView(
 		case "cache_write":
 			return statSeg(input, usage.cacheWrite, "cache", "statusLineOutput");
 		case "cache_hit": {
-			if (!usage.cacheRead) return null;
-			const rate = `${((usage.cacheRead / (usage.cacheRead + usage.cacheWrite + usage.input)) * 100).toFixed(2)}%`;
+			const cache = usage.agentCache ?? usage;
+			if (!cache.cacheRead) return null;
+			const denominator = cache.cacheRead + cache.cacheWrite + cache.input;
+			if (!denominator) return null;
+			const rate = `${((cache.cacheRead / denominator) * 100).toFixed(2)}%`;
 			return view(
 				input,
 				[span(rate, "statusLineSpend")],
