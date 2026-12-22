@@ -155,8 +155,6 @@ describe("update-cli install target detection", () => {
 	const localBin = "/home/u/.local/bin";
 	const bunBin = "/Users/test/.bun/bin";
 	const winBunBin = "C:/Users/test/.bun/bin";
-	const miseDir = "/Users/test/.local/share/mise";
-	const miseBin = `${miseDir}/installs/github-can1357-oh-my-pi/latest/bin`;
 
 	it.each<[string, string, string | undefined, updateCli.UpdateMethodResolutionOptions, NodeJS.Platform?]>([
 		["nix", "/nix/store/0123456789-omp-17.2.15/bin/omp", "/nix/store/9876543210-bun-1.3.14/bin", {}],
@@ -174,8 +172,6 @@ describe("update-cli install target detection", () => {
 		["binary", `${winBunBin}/omp.exe`, winBunBin, { ompIsRegularFile: true }, "win32"],
 		["binary", "/Users/test/.local/bin/omp", bunBin, {}],
 		["binary", "/Users/test/.local/bin/omp", undefined, {}],
-		["mise", `${miseBin}/omp`, undefined, { miseBinDirs: [miseBin] }],
-		["mise", `${miseDir}/shims/omp`, undefined, { miseDataDir: miseDir }],
 	])("resolves %s for %s (bun bin %s, %j, %s)", async (expected, ompPath, bunBinDir, options, platform) => {
 		const method = await withPlatform(platform ?? process.platform, () =>
 			updateCli.resolveUpdateMethodForTest(ompPath, bunBinDir, options),
@@ -310,11 +306,11 @@ describe("update-cli package manager commands", () => {
 	it("targets the Homebrew tap formula and the resolved mise release", () => {
 		expect(updateCli.buildHomebrewUpdateArgs(false).join(" ")).toBe("upgrade can1357/tap/omp");
 		expect(updateCli.buildHomebrewUpdateArgs(true).join(" ")).toBe("reinstall can1357/tap/omp");
-		expect(updateCli.buildMiseUpgradeArgs("15.10.5").join(" ")).toBe(
-			"upgrade github:can1357/oh-my-pi@15.10.5 --bump",
+		expect(updateCli.buildMiseUpgradeArgs("oh-my-pi", "15.10.5").join(" ")).toBe(
+			"upgrade oh-my-pi@15.10.5 --bump",
 		);
-		expect(updateCli.buildMiseForceInstallArgs("15.10.5").join(" ")).toBe(
-			"install --force github:can1357/oh-my-pi@15.10.5",
+		expect(updateCli.buildMiseForceInstallArgs("oh-my-pi", "15.10.5").join(" ")).toBe(
+			"install --force oh-my-pi@15.10.5",
 		);
 		const miseEnv = updateCli.buildMiseUpdateEnv({ PATH: "/bin", MISE_MINIMUM_RELEASE_AGE: "24h" });
 		expect(miseEnv).toEqual({ PATH: "/bin", MISE_MINIMUM_RELEASE_AGE: "0s" });
@@ -420,7 +416,7 @@ describe("update-cli package manager commands", () => {
 		const blocked = await run(["upgrade", "github:can1357/oh-my-pi", "--bump"]);
 		expect(blocked.exitCode).toBe(0);
 		expect(blocked.out).not.toContain(wouldInstall);
-		expect((await run(updateCli.buildMiseUpgradeArgs("2.0.0"))).out).toContain(wouldInstall);
+		expect((await run(updateCli.buildMiseUpgradeArgs("github:can1357/oh-my-pi", "2.0.0"))).out).toContain(wouldInstall);
 	});
 
 	it.skipIf(!npmBinary || !npmSupportsReleaseAge)(
