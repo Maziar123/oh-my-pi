@@ -3,13 +3,11 @@
  * While any frame of a tab, cross-site ones included, shows another extension's page, Chrome refuses this
  * extension's debugger there: `attach` and every `sendCommand` fail with "Cannot access a chrome-extension:// URL
  * of different extension". Password managers draw their inline autofill menus as such frames on a focused field.
- * Chrome checks before running the request, so a refused one is retried once every such frame is emptied and
+ * Chrome checks before running the request, so a refused one is retried once every such frame is pointed at an
+ * empty document (`srcdoc` outranks `src`, so a vendor that re-points the same frame later loads nothing) and
  * hidden: an inline menu sits over the controls below its field, and emptied it would cover them as a blank box.
- * A vendor's `<iframe>` is replaced outright by a fresh blank one (a `srcdoc` set on the vendor's own element can
- * lose to a `src` navigation already under way, and then the vendor's page commits); a `<frame>` cannot be
- * replaced out of its frameset and is pointed at a blank document instead. A navigation Chrome had in flight when
- * a frame was emptied can still commit after that blank document, so an emptied frame is emptied again whenever it
- * loads a document other than its blank one.
+ * A navigation Chrome had in flight when a frame was emptied can still commit after the blank document, so an emptied
+ * frame is emptied again whenever it loads a document other than its blank one.
  * The relay asks for this only in a tab omp drives, so the user's other tabs keep their menus.
  */
 
@@ -31,7 +29,6 @@ interface PageElement {
 	addEventListener(type: string, listener: () => void): void;
 	setAttribute(name: string, value: string): void;
 	readonly style: { setProperty(name: string, value: string, priority?: string): void };
-	replaceWith(element: PageElement): void;
 }
 /** A document or shadow root the injected sweep walks. */
 interface PageRoot {
@@ -40,7 +37,6 @@ interface PageRoot {
 /** The page's `document`, for walking its elements. */
 interface PageDocument extends PageRoot {
 	createTreeWalker(root: PageRoot, whatToShow: number): { nextNode(): PageElement | null };
-	createElement(tagName: string): PageElement;
 }
 /** `chrome.dom` as a content script sees it: reaches shadow roots another extension created closed. */
 interface PageDom {
@@ -157,9 +153,9 @@ async function reportEmptied(tabId: number, srcsByFrame: Map<number, string[]>):
 }
 
 /**
- * Empty and hide other extensions' frames in every frame of the tab; the count of such frames found and emptied,
- * so the retries go on while an emptied frame's blank document has yet to commit. The frames emptied are reported
- * (`onForeignFramesHidden`).
+ * Empty and hide other extensions' frames in every frame of the tab; the count of such frames found, emptied now or
+ * by an earlier sweep, so the retries go on while an emptied frame's blank document has yet to commit. The frames
+ * emptied now are reported (`onForeignFramesHidden`).
  */
 async function neutralizeForeignFrames(tabId: number): Promise<number> {
 	let results: Array<chrome.scripting.InjectionResult<{ found: number; emptied: string[] }>>;
@@ -174,33 +170,11 @@ async function neutralizeForeignFrames(tabId: number): Promise<number> {
 				// `Document` (absent from some programs that load this module) is wider than the walk needs.
 				const documentKey: string = "document";
 				const page: PageDocument = Reflect.get(globalThis, documentKey);
-				// The widened element shape above is not the DOM lib's `Element`; `chrome.dom` only hands it back to
-				// `openOrClosedShadowRoot`, so the reduced view is the one the sweep walks.
-				const dom = chrome.dom as unknown as PageDom;
+				const dom: PageDom = chrome.dom;
 				// A document in a sandbox without `allow-same-origin` (its frame's, or one it inherits) has an opaque
 				// origin, and so does every blank document it gives a child frame.
 				const originKey: string = "origin";
 				const opaquePage = Reflect.get(globalThis, originKey) === "null";
-				/**
-				 * Chrome may still commit the navigation it had in flight (the other extension's page, or its error
-				 * page) after the blank document, and the frame then shows it again with no refusal left to sweep
-				 * it. The blank document is the parent's origin, so a load the parent cannot read is that late
-				 * commit. Where the blank document is opaque too, no load can be read: each emptying is owed one
-				 * load, and a load beyond those is the late commit.
-				 */
-				const reemptyOnLateCommit = (element: PageElement, attribute: string, blank: string) => {
-					const sandbox = element.getAttribute("sandbox");
-					const opaque = opaquePage || (sandbox !== null && !/(^|\s)allow-same-origin(\s|$)/i.test(sandbox));
-					let owed = 1;
-					element.addEventListener("load", () => {
-						if (opaque ? owed > 0 : element.contentDocument !== null) {
-							owed = Math.max(0, owed - 1);
-							return;
-						}
-						owed++;
-						element.setAttribute(attribute, blank);
-					});
-				};
 				const visit = (root: PageRoot) => {
 					// `NodeFilter.SHOW_ELEMENT`; the function is serialized, so it can't close over a module constant.
 					const walker = page.createTreeWalker(root, 1);
@@ -209,26 +183,32 @@ async function neutralizeForeignFrames(tabId: number): Promise<number> {
 						if (tag === "IFRAME" || tag === "FRAME") {
 							const src = element.getAttribute("src") ?? "";
 							if (src.startsWith("chrome-extension://") && !src.startsWith(`chrome-extension://${self}/`)) {
-								element.style.setProperty("display", "none", "important");
-								// `srcdoc` outranks `src`, but set on the vendor's own element it loses to a `src`
-								// navigation already under way: that document commits, and Chrome then refuses the
-								// blank one. A fresh element has no such navigation and loads the blank document at
-								// once. A vendor that re-points the old element later re-points a detached one.
-								if (tag === "FRAME") {
-									// A `<frame>` cannot be replaced out of its frameset; empty it in place, and empty
-									// it again if a navigation it had in flight commits after the blank document.
-									element.setAttribute("src", "about:blank");
-									reemptyOnLateCommit(element, "src", "about:blank");
-								} else {
-									const blank = page.createElement("iframe");
-									blank.setAttribute("srcdoc", "");
-									// Another extension's page script can still reach the replacement by walking the
-									// parent document, though it cannot reach the old element's detached one.
-									reemptyOnLateCommit(blank, "srcdoc", "");
-									blank.style.setProperty("display", "none", "important");
-									element.replaceWith(blank);
+								// `srcdoc` outranks `src`; a `<frame>` has no `srcdoc`. Setting `srcdoc` again would
+								// reload the frame and delay the blank document the retry waits for.
+								const frame = tag === "FRAME";
+								if (frame || element.getAttribute("srcdoc") === null) {
+									const [attribute, blank] = frame ? (["src", "about:blank"] as const) : (["srcdoc", ""] as const);
+									element.setAttribute(attribute, blank);
+									// Chrome may still commit the navigation it had in flight (the other extension's page, or
+									// its error page) after the blank document, and the frame then shows it again with no
+									// refusal left to sweep it. The blank document is the parent's origin, so a load the parent
+									// cannot read is that late commit. Where the blank document is opaque too, no load can be
+									// read: each emptying is owed one load, and a load beyond those is the late commit.
+									const sandbox = element.getAttribute("sandbox");
+									const opaque =
+										opaquePage || (sandbox !== null && !/(^|\s)allow-same-origin(\s|$)/i.test(sandbox));
+									let owed = 1;
+									element.addEventListener("load", () => {
+										if (opaque ? owed > 0 : element.contentDocument !== null) {
+											owed = Math.max(0, owed - 1);
+											return;
+										}
+										owed++;
+										element.setAttribute(attribute, blank);
+									});
+									swept.emptied.push(src);
 								}
-								swept.emptied.push(src);
+								element.style.setProperty("display", "none", "important");
 								swept.found++;
 							}
 						}
