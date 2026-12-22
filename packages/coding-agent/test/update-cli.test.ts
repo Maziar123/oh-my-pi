@@ -303,12 +303,11 @@ describe("update-cli install target detection", () => {
 });
 
 describe("update-cli package manager commands", () => {
-	it("targets the Homebrew tap formula and the resolved mise release", () => {
+	it("targets the Homebrew tap formula and the mise tool with release-age overrides", () => {
 		expect(updateCli.buildHomebrewUpdateArgs(false).join(" ")).toBe("upgrade can1357/tap/omp");
 		expect(updateCli.buildHomebrewUpdateArgs(true).join(" ")).toBe("reinstall can1357/tap/omp");
-		expect(updateCli.buildMiseUpgradeArgs("oh-my-pi", "15.10.5").join(" ")).toBe(
-			"upgrade oh-my-pi@15.10.5 --bump",
-		);
+		expect(updateCli.buildMiseUpgradeArgs("oh-my-pi").join(" ")).toBe("upgrade oh-my-pi --bump --before 0s");
+		expect(updateCli.buildMiseUpgradeArgs("oh-my-pi", false).join(" ")).toBe("upgrade oh-my-pi --bump");
 		expect(updateCli.buildMiseForceInstallArgs("oh-my-pi", "15.10.5").join(" ")).toBe(
 			"install --force oh-my-pi@15.10.5",
 		);
@@ -378,29 +377,16 @@ describe("update-cli package manager commands", () => {
 		expect(updateCli.buildNpmUpdateEnv({ PATH: "/bin" }, false)).toEqual({ PATH: "/bin" });
 	});
 
-	it.skipIf(!miseBinary)("requests the resolved mise release past a per-tool release age", async () => {
+	it.skipIf(!miseBinary)("overrides per-tool release age during actual mise upgrade resolution", async () => {
 		const root = await makeTempDir();
-		// mise lists a release only when it carries at least one asset, and the
-		// asset must deserialize with its own `url`; real GitHub releases always do.
-		const release = (id: number, tag: string, date: string) => ({
-			url: `https://api.github.com/repos/can1357/oh-my-pi/releases/${id}`,
-			id,
-			tag_name: tag,
+		const latest = {
+			tag_name: "v2.0.0",
 			draft: false,
 			prerelease: false,
-			created_at: date,
-			published_at: date,
-			assets: [
-				{
-					url: `https://api.github.com/repos/can1357/oh-my-pi/releases/assets/${id}`,
-					id,
-					name: "omp-linux-x64",
-					browser_download_url: `https://example.invalid/omp-linux-x64-${id}`,
-				},
-			],
-		});
-		const latest = release(2, "v2.0.0", "2026-09-09T00:00:00Z");
-		const releases = [latest, release(1, "v1.0.0", "2020-01-01T00:00:00Z")];
+			created_at: "2026-09-09T00:00:00Z",
+			assets: [],
+		};
+		const releases = [latest, { ...latest, tag_name: "v1.0.0", created_at: "2020-01-01T00:00:00Z" }];
 		using server = serveJson(pathname =>
 			pathname.endsWith("/releases/latest") ? latest : pathname.endsWith("/releases") ? releases : undefined,
 		);
@@ -416,7 +402,7 @@ describe("update-cli package manager commands", () => {
 		const blocked = await run(["upgrade", "github:can1357/oh-my-pi", "--bump"]);
 		expect(blocked.exitCode).toBe(0);
 		expect(blocked.out).not.toContain(wouldInstall);
-		expect((await run(updateCli.buildMiseUpgradeArgs("github:can1357/oh-my-pi", "2.0.0"))).out).toContain(wouldInstall);
+		expect((await run(updateCli.buildMiseUpgradeArgs("github:can1357/oh-my-pi"))).out).toContain(wouldInstall);
 	});
 
 	it.skipIf(!npmBinary || !npmSupportsReleaseAge)(

@@ -1536,18 +1536,18 @@ export async function cleanupUnusedHomebrewKegs(brewPath?: string): Promise<void
 }
 
 /**
- * Build the attended mise update command for `tool` at `expectedVersion`.
+ * Build the attended mise update command.
  *
- * The resolved version is requested explicitly because mise never applies
- * release-age filtering to an exact version. Current mise treats
- * `--minimum-release-age` (and its hidden `--before` alias) on `upgrade` as a
- * stricter filter rather than an override: a tool entry or global setting that
- * pins `minimum_release_age` still hides the new release, so the update would
- * silently become a no-op. `--bump` keeps mise.toml in step with the installed
- * release.
+ * `--before 0s` overrides global and per-tool release-age settings for this
+ * invocation. Unlike `MISE_MINIMUM_RELEASE_AGE`, the command option has the
+ * precedence required when the tool entry itself sets `minimum_release_age`.
+ * `--before` is accepted by mise releases with release-age filtering and is
+ * the hidden compatibility name for `--minimum-release-age` in current mise.
+ * Older mise releases predate the option and reject unknown flags, so callers
+ * omit it when the installed command help does not advertise either name.
  */
-export function buildMiseUpgradeArgs(tool: string, expectedVersion: string): string[] {
-	return ["upgrade", `${tool}@${expectedVersion}`, "--bump"];
+export function buildMiseUpgradeArgs(tool: string, supportsReleaseAgeOverride = true): string[] {
+	return ["upgrade", tool, "--bump", ...(supportsReleaseAgeOverride ? ["--before", "0s"] : [])];
 }
 
 export function buildMiseUpdateEnv(
@@ -1888,7 +1888,9 @@ async function updateViaHomebrew(expectedVersion: string, force: boolean): Promi
 async function updateViaMise(expectedVersion: string, force: boolean, tool: string): Promise<void> {
 	console.log(chalk.dim("Updating via mise..."));
 	const env = buildMiseUpdateEnv();
-	const args = buildMiseUpgradeArgs(tool, expectedVersion);
+	const help = await $`mise upgrade --help`.env(env).quiet().nothrow();
+	const supportsReleaseAgeOverride = help.exitCode === 0 && /(?:--minimum-release-age|--before)\b/.test(help.text());
+	const args = buildMiseUpgradeArgs(tool, supportsReleaseAgeOverride);
 	const exitCode = await runInstaller(["mise", ...args], env);
 	if (exitCode !== 0) {
 		throw new Error(`mise upgrade failed with exit code ${exitCode}`);
