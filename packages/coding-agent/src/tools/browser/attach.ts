@@ -309,13 +309,15 @@ async function probeCdpAt(port: number, signal?: AbortSignal): Promise<boolean> 
  * `exec -a "$0" "$HERE/chrome" "$@"` with $HERE = dirname of the wrapper, and
  * /usr/bin/google-chrome-stable execs the absolute /opt/google/chrome/google-chrome).
  * Scans line-by-line for the final `exec ...` command so helper invocations are never
- * mistaken for the application, then follows wrappers up the chain. Returns null for
+ * mistaken for the application, then follows wrappers up the chain. An absolute target
+ * is followed only when it names a Chromium browser, never `env` or `flatpak`. Returns null for
  * binaries and wrappers without a resolvable exec command. Size-guarded so real
  * binaries are never read into memory.
  */
 async function resolveWrapperTarget(wrapperPath: string): Promise<string | null> {
 	if (process.platform !== "linux") return null;
-	const execRegex = /^\s*exec\s+(?:-a\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?(?:"([^"]+)"|'([^']+)'|(\S+))/;
+	const execRegex =
+		/^\s*exec\s+(?:-a\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?(?:"([^"]+)"|'([^']+)'|((?:\$\{HERE\}|[^\s"'`;}])+))/;
 	let current = wrapperPath;
 	let target: string | null = null;
 	for (let hop = 0; hop < 4; hop++) {
@@ -325,12 +327,15 @@ async function resolveWrapperTarget(wrapperPath: string): Promise<string | null>
 			.text()
 			.catch(() => null);
 		if (!content || content.charCodeAt(0) === 0x7f) break;
-		const word = content.split("\n").reduce<string | null>((found, line) => {
+		// The last eligible target wins, so a fallback `exec` of another program never replaces the browser.
+		const next = content.split("\n").reduce<string | null>((found, line) => {
 			const match = execRegex.exec(line);
-			return match ? (match[1] ?? match[2] ?? match[3] ?? found) : found;
+			const word = match?.[1] ?? match?.[2] ?? match?.[3];
+			if (!word) return found;
+			const relative = /^\$(?:\{HERE\}|HERE)\/(.+)$/.exec(word)?.[1];
+			if (relative) return relative;
+			return word.startsWith("/") && isChromiumBrowserExecutable(word) ? word : found;
 		}, null);
-		const hereMatch = word === null ? null : /^\$(?:\{HERE\}|HERE)\/(.*)$/.exec(word);
-		const next = word === null ? null : word.startsWith("/") ? word : hereMatch?.[1] || null;
 		if (!next) break;
 		const resolved = next.startsWith("/") ? next : path.join(path.dirname(current), next);
 		target = await fs.realpath(resolved).catch(() => resolved);
