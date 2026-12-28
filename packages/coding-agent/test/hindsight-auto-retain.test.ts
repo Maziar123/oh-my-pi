@@ -106,6 +106,9 @@ beforeEach(() => {
 	temp = TempDir.createSync("hindsight-auto-retain-");
 });
 
+/** States the current test built; `afterEach` stops their poll timers. */
+const harnessStates: HindsightSessionState[] = [];
+
 /** `priorTurns`: turns the transcript holds before the state starts tracking (a resumed session). */
 function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: HindsightSessionState, priorTurns = 0) {
 	const entries: unknown[] = [];
@@ -147,6 +150,7 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 		banksSet: new Set<string>(),
 	});
 	owner = state;
+	harnessStates.push(state);
 	const flush = vi.spyOn(state.retainQueue, "flush").mockResolvedValue();
 	state.attachSessionListeners();
 	return {
@@ -206,6 +210,8 @@ function capturePolls(): { polls: Promise<unknown>[] } {
 
 afterEach(async () => {
 	vi.useRealTimers();
+	// A state left running keeps a real 1s poll timer that can fire inside a later test and reach its prototype spy.
+	for (const state of harnessStates.splice(0)) state.dispose();
 	vi.restoreAllMocks();
 	await temp.remove();
 });
