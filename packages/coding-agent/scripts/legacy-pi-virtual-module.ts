@@ -124,6 +124,13 @@ function exportImportTarget(value: unknown): string | null {
 	return null;
 }
 
+const MODULE_TARGET_SUFFIX = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/;
+
+/** True when an export target is a runtime module source rather than a raw asset or declaration file. */
+function isModuleTarget(target: string | null): target is string {
+	return target !== null && !target.endsWith(".d.ts") && MODULE_TARGET_SUFFIX.test(target);
+}
+
 function shimSpecifier(file: string, layout: LegacyPiLayout): string {
 	return path.join(layout.packageDir, "src", "extensibility", file);
 }
@@ -210,6 +217,7 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 
 		for (const exportKey in exportsField) {
 			if (!exportKey.startsWith("./") || exportKey === "." || exportKey.includes("*")) continue;
+			if (!isModuleTarget(exportImportTarget(exportsField[exportKey]))) continue;
 			const subpath = exportKey.slice(2);
 			const key = `${manifest.name}/${subpath}`;
 			addEntry(key, bindingForSubpath(pkg.identifier, subpath), key);
@@ -220,7 +228,7 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 			const sourcePattern = exportImportTarget(exportsField[exportKey]);
 			if (!sourcePattern) continue;
 			const pattern = parseWildcardPattern(exportKey, sourcePattern);
-			if (!pattern || !/\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/.test(pattern.sourceSuffix)) continue;
+			if (!pattern || !MODULE_TARGET_SUFFIX.test(pattern.sourceSuffix)) continue;
 			const rootWildcard = pattern.exportPrefix === "" || pattern.exportPrefix === "/";
 			if (rootWildcard && !pkg.rootWildcard) continue;
 

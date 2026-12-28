@@ -151,6 +151,9 @@ export const observed = [ui.isUiNode(runtime.jsx("text", { text: "x" })), typeof
 		"@oh-my-pi/pi-coding-agent/goals/guided-interview",
 		// `*` matches across `/`; a real extension (`quota-hud.ts`) broke on this nested key.
 		"@oh-my-pi/pi-coding-agent/slash-commands/helpers/active-oauth-account",
+		// A package's runtime module subpaths stay registered alongside its non-module asset exports.
+		"@oh-my-pi/pi-natives/wasm",
+		"@oh-my-pi/pi-utils/bun",
 	])("bundles %s behind its virtual specifier", key => {
 		expect(bundledModuleKeys.has(key)).toBe(true);
 		expect(compiledOverrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
@@ -164,6 +167,10 @@ export const observed = [ui.isUiNode(runtime.jsx("text", { text: "x" })), typeof
 		"@oh-my-pi/pi-coding-agent/main.js",
 		// Worker entries throw without `parentPort` on the main thread (#3508).
 		"@oh-my-pi/pi-coding-agent/eval/js/worker-entry",
+		// Non-module export targets would be imported as modules and fail to resolve when their artifact is built lazily.
+		"@oh-my-pi/pi-natives/wasm.wasm",
+		"@oh-my-pi/pi-natives/THIRD-PARTY-NOTICES.txt",
+		"@oh-my-pi/pi-utils/bun/global",
 	])("keeps %s out of the bundle", key => {
 		expect(bundledModuleKeys.has(key)).toBe(false);
 	});
