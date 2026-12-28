@@ -16,9 +16,14 @@ function runCommand(command, args, options = {}) {
 		cwd: options.cwd,
 		env: options.env,
 		stdio: ["ignore", "pipe", "pipe"],
+		// A hook may print any amount; the default 1 MiB cap would kill it.
+		maxBuffer: Number.POSITIVE_INFINITY,
 	});
+	// The program never started (missing executable or working directory): there is no exit status.
+	if (result.error) throw result.error;
 	return {
-		exitCode: result.status ?? (result.error ? 1 : 0),
+		// No status without an error means a signal ended the process.
+		exitCode: result.status ?? 1,
 		stdout: result.stdout ?? Buffer.alloc(0),
 		stderr: result.stderr ?? Buffer.alloc(0),
 	};
