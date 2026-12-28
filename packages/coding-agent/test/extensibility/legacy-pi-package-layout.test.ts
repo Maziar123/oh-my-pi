@@ -79,6 +79,31 @@ describe("legacy pi virtual module package layout (issue #15208)", () => {
 		);
 	});
 
+	it("registers every explicit export a binary can load and no raw asset", async () => {
+		using temp = TempDir.createSync("omp-legacy-pi-layout-");
+		const layout = await writeInstall(temp, false, false);
+		await Bun.write(
+			temp.join("node_modules/@oh-my-pi/pi-utils/package.json"),
+			JSON.stringify({
+				name: "@oh-my-pi/pi-utils",
+				exports: {
+					".": "./src/index.ts",
+					"./data": "./src/data.json",
+					"./conditional": { types: "./src/oauth.ts", default: "./src/oauth.ts" },
+					"./addon.wasm": "./native/addon.wasm",
+					"./globals": "./types/globals.d.ts",
+				},
+			}),
+		);
+
+		const entries = await collectBundledPiEntries(layout);
+
+		expect(entries.map(entry => entry.key).filter(key => key.startsWith("@oh-my-pi/pi-utils/"))).toEqual([
+			"@oh-my-pi/pi-utils/data",
+			"@oh-my-pi/pi-utils/conditional",
+		]);
+	});
+
 	// Generated loaders import packages by bare name, so the virtual module must live inside the
 	// installed package: a nested install leaves the host no copy (`Could not resolve` before the fix).
 	it.each([false, true])("bundles the packages of an npm install (nested=%p)", async nested => {

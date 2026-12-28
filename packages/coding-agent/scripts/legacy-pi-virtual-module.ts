@@ -124,6 +124,8 @@ function exportImportTarget(value: unknown): string | null {
 	return null;
 }
 
+const MODULE_TARGET_SUFFIX = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/;
+
 function shimSpecifier(file: string, layout: LegacyPiLayout): string {
 	return path.join(layout.packageDir, "src", "extensibility", file);
 }
@@ -210,6 +212,11 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 
 		for (const exportKey in exportsField) {
 			if (!exportKey.startsWith("./") || exportKey === "." || exportKey.includes("*")) continue;
+			const target = exportImportTarget(exportsField[exportKey]);
+			// Raw assets and declarations have no module to register. An unread export shape (null) stays
+			// registered: a bad import fails the build, a missing key fails the binary.
+			const loadable = target === null || target.endsWith(".json") || MODULE_TARGET_SUFFIX.test(target);
+			if (!loadable || target?.endsWith(".d.ts")) continue;
 			const subpath = exportKey.slice(2);
 			const key = `${manifest.name}/${subpath}`;
 			addEntry(key, bindingForSubpath(pkg.identifier, subpath), key);
@@ -220,7 +227,7 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 			const sourcePattern = exportImportTarget(exportsField[exportKey]);
 			if (!sourcePattern) continue;
 			const pattern = parseWildcardPattern(exportKey, sourcePattern);
-			if (!pattern || !/\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/.test(pattern.sourceSuffix)) continue;
+			if (!pattern || !MODULE_TARGET_SUFFIX.test(pattern.sourceSuffix)) continue;
 			const rootWildcard = pattern.exportPrefix === "" || pattern.exportPrefix === "/";
 			if (rootWildcard && !pkg.rootWildcard) continue;
 
