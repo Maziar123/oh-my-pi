@@ -126,11 +126,6 @@ function exportImportTarget(value: unknown): string | null {
 
 const MODULE_TARGET_SUFFIX = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/;
 
-/** True when an export target is a runtime module source rather than a raw asset or declaration file. */
-function isModuleTarget(target: string | null): target is string {
-	return target !== null && !target.endsWith(".d.ts") && MODULE_TARGET_SUFFIX.test(target);
-}
-
 function shimSpecifier(file: string, layout: LegacyPiLayout): string {
 	return path.join(layout.packageDir, "src", "extensibility", file);
 }
@@ -217,7 +212,11 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 
 		for (const exportKey in exportsField) {
 			if (!exportKey.startsWith("./") || exportKey === "." || exportKey.includes("*")) continue;
-			if (!isModuleTarget(exportImportTarget(exportsField[exportKey]))) continue;
+			const target = exportImportTarget(exportsField[exportKey]);
+			// Raw assets and declarations have no module to register. An unread export shape (null) stays
+			// registered: a bad import fails the build, a missing key fails the binary.
+			const loadable = target === null || target.endsWith(".json") || MODULE_TARGET_SUFFIX.test(target);
+			if (!loadable || target?.endsWith(".d.ts")) continue;
 			const subpath = exportKey.slice(2);
 			const key = `${manifest.name}/${subpath}`;
 			addEntry(key, bindingForSubpath(pkg.identifier, subpath), key);
