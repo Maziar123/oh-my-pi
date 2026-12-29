@@ -185,6 +185,8 @@ async function resolvePackageRoot(
  * Derive the bundled legacy Pi module surface from current package exports.
  * Named wildcard exports are expanded from source, including `x/index`
  * spellings; root catch-alls only per {@link BundledPackage.rootWildcard}.
+ * Asset exports stay out: a binary would embed them, and one that is only
+ * built for some releases (the natives `.wasm`) would fail the bundle.
  */
 export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_LAYOUT): Promise<BundledPiEntry[]> {
 	const entries: BundledPiEntry[] = [];
