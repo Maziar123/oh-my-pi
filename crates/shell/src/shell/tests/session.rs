@@ -2088,13 +2088,19 @@ async fn segmented_chain_carries_changes_to_run_variables() {
 	}));
 	let long = format!("printf '{}'", "hello\\n".repeat(200));
 	let hello = "hello\n".repeat(200);
-	let run = HashMap::from([("CI".to_owned(), "true".to_owned())]);
+	// A variable absent from the host environment: the session inherits the
+	// host's variables, so `CI` (set on CI runners) would already be present.
+	let name = ["OMP_CHAIN_TEST_VAR", "OMP_CHAIN_TEST_VAR_2", "OMP_CHAIN_TEST_VAR_3"]
+		.into_iter()
+		.find(|name| std::env::var_os(name).is_none())
+		.expect("no test variable name is absent from the host environment");
+	let run = HashMap::from([(name.to_owned(), "true".to_owned())]);
 	for (env, command, expected) in [
-		(Some(&run), format!("unset CI && {long}; echo \"${{CI-unset}}\""), "unset\n"),
-		(Some(&run), format!("read -r CI </dev/null; {long}; echo \"[$CI]\""), "[]\n"),
-		(Some(&run), format!("export CI=no; {long}; /bin/sh -c 'echo $CI'"), "no\n"),
+		(Some(&run), format!("unset {name} && {long}; echo \"${{{name}-unset}}\""), "unset\n"),
+		(Some(&run), format!("read -r {name} </dev/null; {long}; echo \"[${{{name}}}]\""), "[]\n"),
+		(Some(&run), format!("export {name}=no; {long}; /bin/sh -c 'echo ${name}'"), "no\n"),
 		// The session never had the variable.
-		(None, format!("{long}; echo \"${{CI-unset}}\""), "unset\n"),
+		(None, format!("{long}; echo \"${{{name}-unset}}\""), "unset\n"),
 	] {
 		let (tx, rx) = flume::unbounded::<String>();
 		let options =
